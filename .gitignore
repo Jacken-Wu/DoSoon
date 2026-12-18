@@ -1,0 +1,6 @@
+.codex/
+/DoSoon-产品与技术方案.md
+/build*/
+/.vs/
+/out/
+*.user
