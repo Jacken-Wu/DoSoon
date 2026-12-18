@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <memory>
 #include <vector>
 #include <ctime>
 #include <functional>
@@ -45,6 +46,17 @@ struct Batch {
     Id wake = 0;
 };
 Batch schedule(const std::vector<Task> &tasks, Id at, Id idle, Id earliest, bool repeat = false);
+struct Tone {
+    Text name;
+    Id sourceBytes = 0;
+    std::vector<unsigned char> wav;
+};
+using TonePtr = std::shared_ptr<const Tone>;
+inline constexpr Id maxToneFileBytes = 512 * 1024;
+inline constexpr unsigned maxToneSeconds = 3;
+inline constexpr unsigned maxToneRate = 384000;
+// A compressed source may expand to 16-bit stereo PCM plus the WAV header.
+inline constexpr size_t maxWaveBytes = 44 + maxToneSeconds * maxToneRate * 4;
 struct sqlite3;
 class Store {
     sqlite3 *db = nullptr;
@@ -58,6 +70,8 @@ class Store {
     void transaction(const std::function<void()> &fn);
     Text get(const Text &key, Text fallback = L"");
     void set(const Text &key, const Text &value);
+    TonePtr loadTone();
+    void saveTone(const TonePtr &tone);
     Id save(const Source &source, bool upload);
     std::vector<Task> list(Id at);
     std::vector<Source> sources(Id task);

@@ -25,7 +25,7 @@ void updateTray(DWORD mode) {
     wcscpy_s(icon.szTip, tip.c_str());
     Shell_NotifyIconW(mode, &icon);
 }
-bool fullScreen() {
+bool fullScreen(int monitor) {
     auto w = GetForegroundWindow();
     if (!w || w == GetDesktopWindow() || w == GetShellWindow() || w == overlay)
         return false;
@@ -33,7 +33,7 @@ bool fullScreen() {
     GetClassNameW(w, name, 64);
     if (!wcscmp(name, L"WorkerW") || !wcscmp(name, L"Progman"))
         return false;
-    auto r = screen().rcMonitor;
+    auto r = screens[monitor].rcMonitor;
     RECT f{};
     RECT client{};
     if (!GetClientRect(w, &client))
@@ -60,11 +60,15 @@ void arm() {
     if (next)
         wake(Due, next - at);
 }
+bool editingSettings() {
+    return settingsWindow && !IsIconic(settingsWindow);
+}
 void due() {
     KillTimer(host, Due);
     if (locked || paused)
         return;
-    if (busy || capturing || fullScreen() || visible(card) || visible(panel)) {
+    if (busy || capturing || editingSettings() || fullScreen(opt.popup.monitor) ||
+        visible(card) || visible(panel)) {
         if (visible(panel))
             redraw(panel);
         wake(Due, 1);
@@ -100,9 +104,10 @@ void due() {
         PostQuitMessage(showing.size() == 1 && db->list(at).at(0).due == at + 300 ? 0 : 11);
         return;
     }
+    ShowWindow(toast, SW_HIDE);
     position(card, 360, h);
-    if (opt.sound)
-        MessageBeep(MB_OK);
+    if (opt.sound && !playReminder(opt.tone) && opt.tone)
+        playReminder(nullptr);
     SetTimer(host, Timeout, 100, nullptr);
 }
 bool down(int vk) {
@@ -114,7 +119,7 @@ bool inEdgeBand(POINT p, RECT r, bool left) {
            p.y >= r.top + pad && p.y < r.bottom - pad;
 }
 void edge() {
-    if (locked || capturing || busy || (paused && !visible(panel)))
+    if (locked || capturing || busy || ((paused || editingSettings()) && !visible(panel)))
         return;
     auto tick = GetTickCount64();
     bool dragging = down(VK_LBUTTON) || down(VK_RBUTTON) || down(VK_MBUTTON);
@@ -123,7 +128,7 @@ void edge() {
     POINT p{};
     if (!GetCursorPos(&p))
         return;
-    bool edgeHit = inEdgeBand(p, r, opt.left);
+    bool edgeHit = inEdgeBand(p, r, opt.left());
     if (!edgeHit)
         waitForLeave = false;
     if (visible(panel)) {
@@ -139,8 +144,8 @@ void edge() {
     } else if (!paused && !dragging && !visible(card)) {
         bool hit = edgeHit && !waitForLeave;
         if (hit) {
-            POINT outside{opt.left ? r.left - 1 : r.right, p.y};
-            hit = !MonitorFromPoint(outside, MONITOR_DEFAULTTONULL) && !fullScreen();
+            POINT outside{opt.left() ? r.left - 1 : r.right, p.y};
+            hit = !MonitorFromPoint(outside, MONITOR_DEFAULTTONULL) && !fullScreen(opt.sidebar.monitor);
         }
         if (!hit)
             hovered = 0;
@@ -232,8 +237,8 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (!busy && !capturing) {
                 if (lp == WM_RBUTTONUP)
                     trayMenu();
-                if (lp == WM_LBUTTONUP)
-                    openPanel();
+                else if (lp == WM_LBUTTONDBLCLK)
+                    settings();
             }
             return 0;
         case WM_HOTKEY:
@@ -268,6 +273,8 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             closePanel();
             hideCard();
             enumerate();
+            if (settingsWindow)
+                SendMessage(settingsWindow, DisplaysChanged, 0, 0);
             return 0;
         case WM_TIMECHANGE:
         case WM_POWERBROADCAST:
@@ -373,29 +380,44 @@ void enumerate() {
             return TRUE;
         },
         0);
-    opt.monitor = 0;
+    opt.sidebar.monitor = 0;
     auto device = db->get(L"display");
     for (int i = 0; i < int(screens.size()); ++i) {
         auto &r = screens[i].rcMonitor;
         auto best = screen().rcMonitor;
         if (device == screens[i].szDevice) {
-            opt.monitor = i;
-            return;
+            opt.sidebar.monitor = i;
+            break;
         }
-        if (opt.left ? r.left < best.left : r.right > best.right)
-            opt.monitor = i;
+        if (opt.left() ? r.left < best.left : r.right > best.right)
+            opt.sidebar.monitor = i;
     }
+    opt.popup.monitor = opt.sidebar.monitor;
+    auto popupDevice = db->get(L"popupDisplay");
+    for (int i = 0; i < int(screens.size()); ++i)
+        if (popupDevice == screens[i].szDevice)
+            opt.popup.monitor = i;
 }
-void position(HWND w, int width, int height, int offset) {
-    auto r = screen().rcWork;
+void position(HWND w, int width, int height) {
+    auto &place = w == panel ? opt.sidebar : opt.popup;
+    auto r = screens[place.monitor].rcWork;
     UINT dx = 96, dy = 96;
     GetDpiForMonitor(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy);
-    int margin = scale(28, dx);
-    int a = std::min(scale(width, dx), int(r.right - r.left) - 2 * margin);
-    int b = std::min(scale(height, dy), int(r.bottom - r.top) - 2 * margin);
-    int x = opt.left ? r.left + margin : r.right - a - margin;
-    int y = w == panel ? r.top + (r.bottom - r.top - b) / 2 : r.bottom - margin - b - scale(offset, dy);
-    SetWindowPos(w, HWND_TOPMOST, x, y, a, b, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    auto pos = windowBounds(r, width, height, dx, place, w == panel);
+    int b = pos.bottom - pos.top;
+    if (w == toast && visible(card)) {
+        RECT bounds{};
+        GetWindowRect(card, &bounds);
+        int gap = scale(12, dy);
+        if (bounds.top - gap - b >= r.top)
+            pos.top = bounds.top - gap - b;
+        else if (bounds.bottom + gap + b <= r.bottom)
+            pos.top = bounds.bottom + gap;
+        else
+            return;
+    }
+    SetWindowPos(w, HWND_TOPMOST, pos.left, pos.top, pos.right - pos.left, b,
+                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
     redraw(w);
     UpdateWindow(w);
 }
@@ -436,6 +458,8 @@ void hideCard() {
     if (!visible(card))
         return;
     KillTimer(host, Timeout);
+    if (opt.sound)
+        stopReminder();
     ShowWindow(card, SW_HIDE);
     showing.clear();
     earliest = now() + 30;
@@ -443,7 +467,7 @@ void hideCard() {
 }
 void feedback() {
     if (!locked && !capturing) {
-        position(toast, 140, 48, visible(card) ? 340 : 0);
+        position(toast, 140, 48);
         SetTimer(host, ToastEnd, 1200, nullptr);
     }
 }
@@ -540,25 +564,33 @@ void command(int id) {
             error(L"正在保存截图，请稍后再退出。");
             return;
         }
+        if (settingsWindow && MessageBoxW(settingsWindow, L"退出会放弃尚未保存的设置。确定退出？",
+                                          L"待会儿", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+            return;
         ++generation;
         PostQuitMessage(0);
         break;
     }
 }
+static HMENU makeTrayMenu() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, 0, 5, L"设置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, 0, 3, L"打开清单");
+    AppendMenuW(menu, 0, 1, L"框选截图");
+    AppendMenuW(menu, 0, 2, L"速记一行");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, paused ? MF_CHECKED : 0, 4, L"暂停边缘触发与提醒");
+    AppendMenuW(menu, autoRun() ? MF_CHECKED : 0, 6, L"开机启动");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, 0, 8, L"退出");
+    return menu;
+}
 void trayMenu() {
     int id;
     {
         Modal guard;
-        HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, 0, 3, L"打开清单");
-        AppendMenuW(menu, 0, 1, L"框选截图");
-        AppendMenuW(menu, 0, 2, L"速记一行");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, paused ? MF_CHECKED : 0, 4, L"暂停边缘触发与提醒");
-        AppendMenuW(menu, 0, 5, L"设置与截图整理…");
-        AppendMenuW(menu, autoRun() ? MF_CHECKED : 0, 6, L"开机启动");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, 0, 8, L"退出");
+        HMENU menu = makeTrayMenu();
         auto old = GetForegroundWindow();
         SetForegroundWindow(host);
         POINT p;
@@ -588,7 +620,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
         }
     }
     winrt::init_apartment(winrt::apartment_type::single_threaded);
-    INITCOMMONCONTROLSEX init{sizeof(init), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS};
+    INITCOMMONCONTROLSEX init{sizeof(init), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&init);
     ULONG_PTR token = 0;
     Gdiplus::GdiplusStartupInput gdiplus;
@@ -664,6 +696,39 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
             if (!inEdgeBand({-4, 0}, testRect, false) || inEdgeBand({-5, 0}, testRect, false) ||
                 !inEdgeBand({-1600, 799}, testRect, true) || inEdgeBand({-1600, 800}, testRect, true))
                 result = 7;
+            auto placed = [&](Anchor where, int x, int y) {
+                auto pos = windowBounds(testRect, 360, 200, 144, {where, 0, {0, 0, 0, 0}}, false);
+                return pos.left == x && pos.top == y && pos.right == x + 540 && pos.bottom == y + 300;
+            };
+            if (!placed(Anchor::TopLeft, -1600, -100) || !placed(Anchor::TopRight, -540, -100) ||
+                !placed(Anchor::BottomLeft, -1600, 600) || !placed(Anchor::BottomRight, -540, 600) ||
+                !placed(Anchor::TopCenter, -1070, -100) || !placed(Anchor::BottomCenter, -1070, 600) ||
+                !placed(Anchor::Left, -1600, 250) || !placed(Anchor::Right, -540, 250))
+                result = 9;
+            auto inset = windowBounds(testRect, 408, 760, 144, {Anchor::Right, 0, {20, 40, 0, 64}}, true);
+            auto large = windowBounds({0, 0, 640, 480}, 360, 311, 144,
+                                      {Anchor::BottomLeft, 0, {0, 400, 400, 0}}, false);
+            if (inset.top != -70 || inset.right != -96 || inset.bottom != 840 ||
+                large.right != 640 || large.top != 0 || large.left != 100)
+                result = 10;
+            SendMessage(host, Tray, 0, WM_LBUTTONUP);
+            if (visible(panel) || settingsWindow)
+                result = 14;
+            HMENU menu = makeTrayMenu();
+            const UINT expected[] = {5, 0, 3, 1, 2, 0, 4, 6, 0, 8};
+            wchar_t first[32]{};
+            GetMenuStringW(menu, 0, first, 32, MF_BYPOSITION);
+            if (GetMenuItemCount(menu) != int(std::size(expected)) || wcscmp(first, L"设置"))
+                result = 15;
+            for (int i = 0; i < int(std::size(expected)); ++i) {
+                if (expected[i] ? GetMenuItemID(menu, i) != expected[i]
+                                : !(GetMenuState(menu, i, MF_BYPOSITION) & MF_SEPARATOR))
+                    result = 15;
+            }
+            DestroyMenu(menu);
+            auto wave = FindResourceW(h, MAKEINTRESOURCEW(IDW_REMINDER), L"WAVE");
+            if (!wave || SizeofResource(h, wave) <= 44)
+                result = 16;
             if (!verifySettings())
                 result = 8;
             for (int i : {101, 102, 103, 104}) {
@@ -698,9 +763,13 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
                 settings();
             MSG msg;
             while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+                if (settingsWindow && IsDialogMessage(settingsWindow, &msg))
+                    continue;
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
             }
+            if (settingsWindow)
+                DestroyWindow(settingsWindow);
             WTSUnRegisterSessionNotification(host);
             Shell_NotifyIconW(NIM_DELETE, &icon);
         }
@@ -716,6 +785,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
         DestroyIcon(smallIcon);
     if (appIcon)
         DestroyIcon(appIcon);
+    stopReminder();
     db.reset();
     Gdiplus::GdiplusShutdown(token);
     if (mutex)

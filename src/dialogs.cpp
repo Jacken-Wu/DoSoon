@@ -1,6 +1,8 @@
+#include <winrt/base.h>
 #include "app.h"
 #include <imm.h>
 #include <future>
+#include <commdlg.h>
 namespace {
 void setDialogIcons(HWND w) {
     SendMessage(w, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon));
@@ -54,21 +56,106 @@ void fillProvider(HWND w, int index) {
     set(w, 26, p.url);
     keyHint(w);
 }
-struct TestState {
+struct SettingsState {
     std::future<Text> pending;
+    PositionEditor positions;
+    TonePtr tone;
+    std::future<TonePtr> decoding;
+    bool previewing = false;
 };
+void showTone(HWND w, const TonePtr &tone) {
+    set(w, IDC_SOUND_NAME, tone ? tone->name : L"清跃 A（内置默认）");
+    set(w, IDC_SOUND_INFO, toneDetails(tone));
+    EnableWindow(GetDlgItem(w, IDC_SOUND_RESET), bool(tone));
+}
+void stopPreview(HWND w, SettingsState &state) {
+    if (!state.previewing)
+        return;
+    KillTimer(w, 3);
+    stopReminder();
+    state.previewing = false;
+    set(w, IDC_SOUND_PREVIEW, L"试听");
+}
+void chooseTone(HWND w, SettingsState &state) {
+    stopPreview(w, state);
+    Modal guard;
+    std::vector<wchar_t> path(32768);
+    OPENFILENAMEW pick{sizeof(pick)};
+    pick.hwndOwner = w;
+    auto title = L"选择本地提示音（" + toneLimits() + L"）";
+    pick.lpstrTitle = title.c_str();
+    pick.lpstrFilter = L"音频文件 (*.wav;*.mp3;*.m4a;*.flac)\0*.wav;*.mp3;*.m4a;*.flac\0";
+    pick.lpstrFile = path.data();
+    pick.nMaxFile = DWORD(path.size());
+    pick.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&pick))
+        return;
+    std::packaged_task<TonePtr()> decode([file = Text(path.data())] {
+        winrt::init_apartment();
+        struct Apartment {
+            ~Apartment() { winrt::uninit_apartment(); }
+        } apartment;
+        return importTone(file);
+    });
+    auto future = decode.get_future();
+    std::thread(std::move(decode)).detach();
+    state.decoding = std::move(future);
+    for (int id : {IDC_SOUND_CHOOSE, IDC_SOUND_PREVIEW, IDC_SOUND_RESET, IDOK})
+        EnableWindow(GetDlgItem(w, id), FALSE);
+    set(w, IDC_SOUND_INFO, L"正在读取音频…");
+    SetTimer(w, 2, 50, nullptr);
+}
+void finishImport(HWND w, SettingsState &state) {
+    if (!state.decoding.valid() ||
+        state.decoding.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return;
+    KillTimer(w, 2);
+    Text failure;
+    try {
+        state.tone = state.decoding.get();
+    } catch (ToneLimit limit) {
+        failure = limit == ToneLimit::FileSize ? L"文件过大。" : L"音频过长。";
+        failure += L"提示音" + toneLimits() + L"，请重新选择。";
+    } catch (...) {
+        failure = L"无法读取音频。请选择有效的单声道或双声道 WAV、MP3、M4A 或 FLAC 文件。";
+    }
+    showTone(w, state.tone);
+    EnableWindow(GetDlgItem(w, IDC_SOUND_CHOOSE), TRUE);
+    EnableWindow(GetDlgItem(w, IDC_SOUND_PREVIEW), TRUE);
+    EnableWindow(GetDlgItem(w, IDOK), !state.pending.valid());
+    if (!failure.empty())
+        MessageBoxW(w, failure.c_str(), L"提示音导入失败", MB_OK | MB_ICONWARNING);
+}
+const wchar_t *marginNames[] = {L"Top", L"Bottom", L"Left", L"Right"};
+void savePositions(const Placement &sidebar, const Placement &popup) {
+    db->set(L"left", num(sidebar.anchor == Anchor::Left));
+    db->set(L"reminderPosition", num(int(popup.anchor)));
+    db->set(L"display", screens[sidebar.monitor].szDevice);
+    db->set(L"popupDisplay", screens[popup.monitor].szDevice);
+    for (int i = 0; i < 4; ++i) {
+        db->set(Text(L"popup") + marginNames[i], num(popup.margins[i]));
+        db->set(Text(L"sidebar") + marginNames[i], num(sidebar.margins[i]));
+    }
+}
+void saveLocalOptions(const Options &v, const Options &old) {
+    savePositions(v.sidebar, v.popup);
+    db->set(L"sound", num(v.sound));
+    if (v.tone != old.tone)
+        db->saveTone(v.tone);
+}
+bool changed(const Placement &a, const Placement &b) {
+    return a.anchor != b.anchor || a.monitor != b.monitor || a.margins != b.margins;
+}
 INT_PTR CALLBACK config(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     try {
         if (msg == WM_INITDIALOG) {
             setDialogIcons(w);
             SetWindowLongPtr(w, DWLP_USER, lp);
             status(w);
-            for (auto s : {L"右侧触发", L"左侧触发"})
-                SendDlgItemMessage(w, 15, CB_ADDSTRING, 0, (LPARAM)s);
-            for (auto &s : screens)
-                SendDlgItemMessage(w, 16, CB_ADDSTRING, 0, (LPARAM)s.szDevice);
-            SendDlgItemMessage(w, 15, CB_SETCURSEL, opt.left, 0);
-            SendDlgItemMessage(w, 16, CB_SETCURSEL, opt.monitor, 0);
+            auto &state = *reinterpret_cast<SettingsState *>(lp);
+            state.positions.init(w);
+            state.tone = opt.tone;
+            showTone(w, state.tone);
             for (auto label : {L"每 5 分钟提醒未完成任务", L"仅首次提醒（5 分钟后）", L"关闭主动提醒"})
                 SendDlgItemMessage(w, 17, CB_ADDSTRING, 0, (LPARAM)label);
             SendDlgItemMessage(w, 17, CB_SETCURSEL, !opt.remind ? 2 : opt.repeat ? 0 : 1, 0);
@@ -86,21 +173,63 @@ INT_PTR CALLBACK config(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                                (LPARAM)L"进程名，用分号分隔，如 WeChat.exe");
             return TRUE;
         }
-        auto state = reinterpret_cast<TestState *>(GetWindowLongPtr(w, DWLP_USER));
+        auto state = reinterpret_cast<SettingsState *>(GetWindowLongPtr(w, DWLP_USER));
+        if (msg == WM_SIZE && wp == SIZE_MINIMIZED && state)
+            stopPreview(w, *state);
+        if (msg == WM_DESTROY && state) {
+            stopPreview(w, *state);
+            state->tone.reset();
+            state->decoding = {};
+        }
+        if (msg == WM_NCDESTROY && settingsWindow == w)
+            settingsWindow = nullptr;
+        if (state && state->positions.handle(w, msg, wp, lp))
+            return TRUE;
+        if (msg == WM_TIMER && state && wp == 2) {
+            finishImport(w, *state);
+            return TRUE;
+        }
+        if (msg == WM_TIMER && state && wp == 3) {
+            stopPreview(w, *state);
+            return TRUE;
+        }
         if (msg == WM_TIMER && wp == 1 && state) {
             if (state->pending.valid() &&
                 state->pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 KillTimer(w, 1);
-                for (int i : {22, 23, 24, 26, 27, IDOK})
+                EnableWindow(GetDlgItem(w, IDOK), !state->decoding.valid());
+                for (int i : {22, 23, 24, 26, 27})
                     EnableWindow(GetDlgItem(w, i), TRUE);
                 set(w, 28, state->pending.get());
             }
             return TRUE;
         }
-        if (msg != WM_COMMAND)
+        if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
+            DestroyWindow(w);
+            return TRUE;
+        }
+        if (msg != WM_COMMAND || !state)
             return FALSE;
-        if (LOWORD(wp) == IDCANCEL) {
-            EndDialog(w, 0);
+        if (LOWORD(wp) == IDC_SOUND_PREVIEW && HIWORD(wp) == BN_CLICKED) {
+            if (state->previewing) {
+                stopPreview(w, *state);
+            } else if (playReminder(state->tone)) {
+                set(w, IDC_SOUND_PREVIEW, L"停止");
+                state->previewing = true;
+                SetTimer(w, 3, toneDuration(state->tone) + 100, nullptr);
+            } else {
+                MessageBoxW(w, L"无法播放，请检查音频输出设备。", L"提示音", MB_OK | MB_ICONWARNING);
+            }
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDC_SOUND_CHOOSE && HIWORD(wp) == BN_CLICKED) {
+            chooseTone(w, *state);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDC_SOUND_RESET && HIWORD(wp) == BN_CLICKED) {
+            stopPreview(w, *state);
+            state->tone.reset();
+            showTone(w, state->tone);
             return TRUE;
         }
         if (LOWORD(wp) == 22 && HIWORD(wp) == CBN_SELCHANGE) {
@@ -131,17 +260,18 @@ INT_PTR CALLBACK config(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (LOWORD(wp) != IDOK)
             return FALSE;
+        if (state->pending.valid() || state->decoding.valid())
+            return TRUE;
         Options v = opt;
+        v.tone = state->tone;
         v.minutes = GetDlgItemInt(w, 20, nullptr, FALSE);
         v.days = GetDlgItemInt(w, 21, nullptr, FALSE);
         if (v.minutes < 1 || v.minutes > 1440 || v.days < 0 || v.days > 3650 || value(w, 21).empty()) {
             error(L"稍后时间可设为 1–1440 分钟，原图保留 0–3650 天。");
             return TRUE;
         }
-        v.left = SendDlgItemMessage(w, 15, CB_GETCURSEL, 0, 0) == 1;
-        v.monitor = int(SendDlgItemMessage(w, 16, CB_GETCURSEL, 0, 0));
-        if (v.monitor < 0 || v.monitor >= int(screens.size()))
-            v.monitor = 0;
+        v.sidebar = state->positions.sidebar;
+        v.popup = state->positions.popup;
         auto mode = SendDlgItemMessage(w, 17, CB_GETCURSEL, 0, 0);
         v.remind = mode != 2;
         if (v.remind)
@@ -149,18 +279,35 @@ INT_PTR CALLBACK config(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         v.sound = !!IsDlgButtonChecked(w, 18);
         v.privateCard = !!IsDlgButtonChecked(w, 19);
         v.provider = readProvider(w);
+        v.exclusions = value(w, 25);
+        for (int i = 0; i < 2; ++i)
+            v.hot[i] = WORD(SendDlgItemMessage(w, 11 + i, HKM_GETHOTKEY, 0, 0));
+        bool switched = v.provider.url != opt.provider.url || v.provider.index != opt.provider.index ||
+                        v.provider.model != opt.provider.model;
+        // Local sound and placement edits do not require cloud credentials or hotkey registration.
+        bool soundChanged = v.sound != opt.sound || v.tone != opt.tone;
+        if ((soundChanged || changed(v.sidebar, opt.sidebar) || changed(v.popup, opt.popup)) && !switched &&
+            !GetWindowTextLengthW(GetDlgItem(w, 24)) && v.exclusions == opt.exclusions &&
+            v.minutes == opt.minutes && v.days == opt.days && v.remind == opt.remind &&
+            v.repeat == opt.repeat && v.privateCard == opt.privateCard &&
+            v.hot[0] == opt.hot[0] && v.hot[1] == opt.hot[1]) {
+            db->transaction([&] { saveLocalOptions(v, opt); });
+            opt = v;
+            DestroyWindow(w);
+            closePanel();
+            hideCard();
+            return TRUE;
+        }
         if (auto err = validate(v.provider); !err.empty()) {
             error(err.c_str());
             return TRUE;
         }
         v.cloud = true;
-        v.exclusions = value(w, 25);
-        for (int i = 0; i < 2; i++)
-            v.hot[i] = WORD(SendDlgItemMessage(w, 11 + i, HKM_GETHOTKEY, 0, 0));
         auto old = opt;
         opt = v;
         registerKeys();
         if (!opt.registered[0] || !opt.registered[1]) {
+            SendDlgItemMessage(w, 60, BM_CLICK, 0, 0);
             status(w);
             opt = old;
             registerKeys();
@@ -168,25 +315,22 @@ INT_PTR CALLBACK config(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         auto key = value(w, 24);
         if (!saveKey(v.provider, key)) {
+            SendDlgItemMessage(w, 60, BM_CLICK, 0, 0);
             opt = old;
             registerKeys();
             error(L"请填写有效密钥，以便保存在 Windows 凭据管理器中。");
             return TRUE;
         }
-        bool switched = v.provider.url != old.provider.url || v.provider.index != old.provider.index ||
-                        v.provider.model != old.provider.model;
         if (switched || v.exclusions != old.exclusions)
             ++generation;
         try {
             db->transaction([&] {
                 db->set(L"hot1", num(v.hot[0]));
                 db->set(L"hot2", num(v.hot[1]));
-                db->set(L"left", num(v.left));
-                db->set(L"display", screen().szDevice);
+                saveLocalOptions(v, old);
                 db->set(L"minutes", num(v.minutes));
                 db->set(L"days", num(v.days));
                 db->set(L"remind", num(v.remind));
-                db->set(L"sound", num(v.sound));
                 db->set(L"privacy", num(v.privateCard));
                 db->set(L"cloud", num(v.cloud));
                 db->set(L"exclude", v.exclusions);
@@ -205,7 +349,11 @@ INT_PTR CALLBACK config(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             registerKeys();
             throw;
         }
-        EndDialog(w, 1);
+        DestroyWindow(w);
+        closePanel();
+        hideCard();
+        cleanImages();
+        refresh();
         return TRUE;
     } catch (...) {
         error(L"设置保存失败，请检查本地存储。");
@@ -373,16 +521,109 @@ INT_PTR CALLBACK preview(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return FALSE;
 }
+bool verifySoundSettings() {
+    if (toneDuration(nullptr) != 925)
+        return false;
+    // Use an in-memory copy to exercise the same completion path as a file selection.
+    auto res = FindResourceW(instance, MAKEINTRESOURCEW(IDW_REMINDER), L"WAVE");
+    auto audio = static_cast<const BYTE *>(LockResource(LoadResource(instance, res)));
+    auto tone = std::make_shared<Tone>();
+    tone->name = L"我的 & 提醒.wav";
+    tone->sourceBytes = SizeofResource(instance, res);
+    tone->wav.assign(audio, audio + tone->sourceBytes);
+    SettingsState sound;
+    auto open = [&] {
+        settingsWindow = CreateDialogParam(instance, MAKEINTRESOURCE(102), nullptr, config, (LPARAM)&sound);
+        return settingsWindow;
+    };
+    auto dialog = open();
+    if (!dialog)
+        return false;
+    std::promise<TonePtr> imported;
+    sound.decoding = imported.get_future();
+    imported.set_value(tone);
+    SendMessage(dialog, WM_TIMER, 2, 0);
+    bool ok = !opt.tone && value(dialog, IDC_SOUND_NAME) == tone->name &&
+              value(dialog, IDC_SOUND_INFO) == toneDetails(tone) && !IsDlgButtonChecked(dialog, 18);
+    CheckDlgButton(dialog, 18, BST_CHECKED);
+    SendMessage(dialog, WM_COMMAND, IDOK, 0);
+    loadOptions();
+    if (!ok || settingsWindow || !opt.tone || !opt.sound || opt.tone->wav != tone->wav)
+        return false;
+    dialog = open();
+    if (!dialog)
+        return false;
+    SendDlgItemMessage(dialog, IDC_SOUND_RESET, BM_CLICK, 0, 0);
+    ok = !sound.tone && !IsWindowEnabled(GetDlgItem(dialog, IDC_SOUND_RESET));
+    SendMessage(dialog, WM_COMMAND, IDCANCEL, 0);
+    loadOptions();
+    if (!ok || !opt.tone || opt.tone->name != tone->name)
+        return false;
+    dialog = open();
+    if (!dialog)
+        return false;
+    SendDlgItemMessage(dialog, IDC_SOUND_RESET, BM_CLICK, 0, 0);
+    SendMessage(dialog, WM_COMMAND, IDOK, 0);
+    loadOptions();
+    return !settingsWindow && !opt.tone && opt.sound && !db->loadTone() && db->get(L"provider").empty();
+}
 } // namespace
 bool verifySettings() {
     // The real settings initializer runs against the in-memory smoke-test database.
-    TestState test;
+    if (opt.popup.anchor != Anchor::BottomRight)
+        return false;
+    db->set(L"left", L"1");
+    db->set(L"reminderPosition", L"99");
+    loadOptions();
+    if (opt.popup.anchor != Anchor::BottomLeft)
+        return false;
+    db->set(L"reminderPosition", L"6");
+    loadOptions();
+    SettingsState test;
     auto w = CreateDialogParam(instance, MAKEINTRESOURCE(102), nullptr, config, (LPARAM)&test);
     if (!w)
         return false;
     bool ok = !GetWindow(w, GW_OWNER) && (GetWindowLongPtr(w, GWL_EXSTYLE) & WS_EX_APPWINDOW) &&
               SendDlgItemMessage(w, 17, CB_GETCURSEL, 0, 0) == 0 &&
+              GetDlgItem(w, IDC_SOUND_PREVIEW) && test.positions.popup.anchor == Anchor::Left &&
               readProvider(w).model == L"deepseek-flash";
+    settingsWindow = w;
+    ok = ok && !busy;
+    auto &editor = test.positions;
+    auto view = GetDlgItem(w, 64);
+    auto actualScreens = screens;
+    screens.resize(2);
+    screens[0].rcWork = screens[0].rcMonitor = {0, 0, 2560, 1440};
+    screens[1].rcWork = screens[1].rcMonitor = {-1130, -368, 0, 1440};
+    wcscpy_s(screens[0].szDevice, L"DISPLAY1");
+    wcscpy_s(screens[1].szDevice, L"DISPLAY2");
+    editor.popup.monitor = editor.sidebar.monitor = 0;
+    SendDlgItemMessage(w, 61, BM_CLICK, 0, 0);
+    ok = ok && verifyTargets(view, editor);
+    for (int i = 0; i < 5; ++i)
+        SendMessage(view, WM_KEYDOWN, VK_RIGHT, 0);
+    SetDlgItemInt(w, 78, 72, FALSE);
+    ok = ok && editor.page == 1 && editor.popup.monitor == 1 && editor.popup.anchor == Anchor::Right &&
+         editor.popup.margins[3] == 72 && SendDlgItemMessage(w, 74, TBM_GETPOS, 0, 0) == 72;
+    SendDlgItemMessage(w, 62, BM_CLICK, 0, 0);
+    ok = ok && verifyTargets(view, editor);
+    SendDlgItemMessage(w, 74, TBM_SETPOS, TRUE, 48);
+    SendMessage(w, WM_HSCROLL, TB_THUMBTRACK, (LPARAM)GetDlgItem(w, 74));
+    ok = ok && editor.page == 2 && editor.sidebar.monitor == 0 && editor.sidebar.anchor == Anchor::Right &&
+         GetDlgItemInt(w, 78, nullptr, FALSE) == 48 && editor.popup.margins[3] == 72;
+    db->transaction([&] { savePositions(editor.sidebar, editor.popup); });
+    loadOptions();
+    ok = ok && db->get(L"popupDisplay") == L"DISPLAY2" && db->get(L"display") == L"DISPLAY1" &&
+         opt.popup.margins[3] == 72 && opt.sidebar.margins[3] == 48 && opt.popup.anchor == Anchor::Right;
+    SendDlgItemMessage(w, 80, BM_CLICK, 0, 0);
+    ok = ok && editor.sidebar.margins[3] == 28 && editor.popup.margins[3] == 72;
+    screens.resize(1);
+    opt.sidebar.monitor = opt.popup.monitor = 0;
+    SendMessage(w, DisplaysChanged, 0, 0);
+    ok = ok && editor.popup.monitor == 0 && editor.sidebar.monitor == 0;
+    screens = actualScreens;
+    SendMessage(w, DisplaysChanged, 0, 0);
+    SendDlgItemMessage(w, 60, BM_CLICK, 0, 0);
     for (int i = 1; i < 5; ++i) {
         set(w, 24, L"mock-key");
         SendDlgItemMessage(w, 22, CB_SETCURSEL, i, 0);
@@ -393,17 +634,44 @@ bool verifySettings() {
     set(w, 24, L"mock-key");
     set(w, 26, L"http://127.0.0.1:11434/v1/chat/completions");
     ok = ok && value(w, 24).empty();
-    DestroyWindow(w);
-    return ok;
+    SendMessage(w, WM_CLOSE, 0, 0);
+    if (!ok || settingsWindow || opt.sidebar.margins[3] != 48)
+        return false;
+    SettingsState second;
+    settingsWindow = CreateDialogParam(instance, MAKEINTRESOURCE(102), nullptr, config, (LPARAM)&second);
+    if (!settingsWindow)
+        return false;
+    SendDlgItemMessage(settingsWindow, 61, BM_CLICK, 0, 0);
+    SetDlgItemInt(settingsWindow, 78, 56, FALSE);
+    SendMessage(settingsWindow, WM_COMMAND, IDOK, 0);
+    bool saved = !settingsWindow && db->get(L"popupRight") == L"56" && db->get(L"provider").empty();
+    if (settingsWindow)
+        DestroyWindow(settingsWindow);
+    return saved && verifySoundSettings();
 }
 void loadOptions() {
     opt.hot[0] = WORD(option(L"hot1", opt.hot[0]));
     opt.hot[1] = WORD(option(L"hot2", opt.hot[1]));
-    opt.left = !!option(L"left", 0);
+    opt.sidebar.anchor = option(L"left", 0) ? Anchor::Left : Anchor::Right;
+    int anchor = option(L"reminderPosition", -1);
+    if (anchor == 6)
+        opt.popup.anchor = opt.sidebar.anchor;
+    else if (anchor < 0 || anchor > int(Anchor::Right))
+        opt.popup.anchor = opt.left() ? Anchor::BottomLeft : Anchor::BottomRight;
+    else
+        opt.popup.anchor = Anchor(anchor);
+    for (int i = 0; i < 4; ++i) {
+        auto margin = [&](Text key) { return std::clamp(option(key.c_str(), 28), 0, maxMargin); };
+        opt.sidebar.margins[i] = margin(Text(L"sidebar") + marginNames[i]);
+        opt.popup.margins[i] = margin(Text(L"popup") + marginNames[i]);
+    }
     opt.minutes = option(L"minutes", 5);
     opt.days = option(L"days", 7);
     opt.remind = !!option(L"remind", 1);
     opt.sound = !!option(L"sound", 0);
+    opt.tone = db->loadTone();
+    if (opt.tone && !toneDuration(opt.tone))
+        opt.tone.reset();
     opt.privateCard = !!option(L"privacy", 0);
     opt.repeat = !!option(L"repeat", 1);
     opt.provider = savedProvider(option(L"provider", 0));
@@ -411,13 +679,19 @@ void loadOptions() {
     opt.exclusions = db->get(L"exclude");
 }
 void settings() {
-    Modal guard;
     closePanel();
     hideCard();
-    TestState state;
-    DialogBoxParam(instance, MAKEINTRESOURCE(102), nullptr, config, (LPARAM)&state);
-    cleanImages();
-    refresh();
+    if (!settingsWindow) {
+        static SettingsState state;
+        state = {};
+        settingsWindow = CreateDialogParam(instance, MAKEINTRESOURCE(102), nullptr, config, (LPARAM)&state);
+        if (!settingsWindow) {
+            error(L"无法打开设置窗口。");
+            return;
+        }
+    }
+    ShowWindow(settingsWindow, IsIconic(settingsWindow) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(settingsWindow);
 }
 bool annotate(Text &note, bool upload) {
     Modal guard;

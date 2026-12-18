@@ -12,6 +12,9 @@ struct Query {
     sqlite3_stmt *st = nullptr;
     int col = 0;
     void bind(Id n) { require(sqlite3_bind_int64(st, ++col, n) == SQLITE_OK); }
+    void bind(const std::vector<unsigned char> &data) {
+        require(sqlite3_bind_blob(st, ++col, data.data(), int(data.size()), SQLITE_TRANSIENT) == SQLITE_OK);
+    }
     void bind(const Text &s) {
         require(sqlite3_bind_text16(st, ++col, s.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
     }
@@ -49,6 +52,8 @@ Store::Store(const Text &path) {
 PRAGMA foreign_keys=ON;
 PRAGMA synchronous=FULL;
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reminder_sound(
+ id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,source_bytes INTEGER NOT NULL,wav BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY,created INTEGER,app TEXT,note TEXT,file TEXT);
 CREATE TABLE IF NOT EXISTS task(
  id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,created INTEGER,done INTEGER DEFAULT 0,
@@ -87,6 +92,31 @@ Text Store::get(const Text &key, Text fallback) {
 }
 void Store::set(const Text &key, const Text &value) {
     run(db, "INSERT OR REPLACE INTO settings VALUES(?,?)", key, value);
+}
+TonePtr Store::loadTone() {
+    Query q(db, "SELECT name,source_bytes,wav FROM reminder_sound WHERE id=1 "
+                "AND source_bytes BETWEEN 1 AND ? AND length(wav) BETWEEN 45 AND ?",
+            maxToneFileBytes, Id(maxWaveBytes));
+    if (!q.row())
+        return {};
+    auto data = static_cast<const unsigned char *>(sqlite3_column_blob(q.st, 2));
+    if (!data)
+        return {};
+    auto tone = std::make_shared<Tone>();
+    tone->name = q.str(0);
+    tone->sourceBytes = q.n(1);
+    tone->wav.assign(data, data + sqlite3_column_bytes(q.st, 2));
+    return tone;
+}
+void Store::saveTone(const TonePtr &tone) {
+    if (!tone) {
+        run(db, "DELETE FROM reminder_sound WHERE id=1");
+        return;
+    }
+    require(tone->sourceBytes > 0 && tone->sourceBytes <= maxToneFileBytes &&
+            tone->wav.size() <= maxWaveBytes);
+    run(db, "INSERT OR REPLACE INTO reminder_sound VALUES(1,?,?,?)",
+        tone->name, tone->sourceBytes, tone->wav);
 }
 Id Store::save(const Source &s, bool upload) {
     Id id = 0;

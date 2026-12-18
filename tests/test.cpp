@@ -1,16 +1,65 @@
 #include "store.h"
 #include "cloud.h"
+#include "sound.h"
 #include <cassert>
 #include <iostream>
 #include <windows.h>
 #include <winrt/base.h>
 #include <filesystem>
+#include <fstream>
 
 Task task(Store &db, Id id) {
     for (auto t : db.list(now()))
         if (t.id == id)
             return t;
     throw std::logic_error("missing task");
+}
+void checkToneLimits(const TonePtr &source, std::filesystem::path file) {
+    file.replace_extension(L".wav");
+    assert(!std::filesystem::exists(file));
+    // The bundled chime is 48 kHz mono PCM16. Extend it with silence and optional RIFF padding.
+    auto write = [&](DWORD frames, size_t totalBytes) {
+        auto wav = source->wav;
+        auto put = [&](size_t offset, DWORD value) { memcpy(wav.data() + offset, &value, sizeof(value)); };
+        wav.resize(44 + 2 * frames);
+        put(40, 2 * frames);
+        if (totalBytes) {
+            auto end = wav.size();
+            wav.resize(totalBytes);
+            memcpy(wav.data() + end, "JUNK", 4);
+            put(end + 4, DWORD(totalBytes - end - 8));
+        }
+        put(4, DWORD(wav.size() - 8));
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(wav.data()), wav.size());
+        assert(out.good());
+    };
+    auto rejected = [&](ToneLimit expected) {
+        try {
+            importTone(file.wstring());
+        } catch (ToneLimit limit) {
+            return limit == expected;
+        }
+        return false;
+    };
+    write(144000, 524288);
+    auto exact = importTone(file.wstring());
+    assert(exact->sourceBytes == 524288 && toneDuration(exact) == 3000);
+    write(144001, 0);
+    assert(rejected(ToneLimit::Duration));
+    write(48000, 524289);
+    assert(rejected(ToneLimit::FileSize));
+    std::filesystem::remove(file);
+
+    auto legacy = std::make_shared<Tone>(*source);
+    legacy->sourceBytes = 524289;
+    assert(!toneDuration(legacy));
+    legacy->sourceBytes = source->sourceBytes;
+    // A previously saved, valid 12 kHz WAV with the same frame count lasts 3.7 seconds.
+    DWORD rate = 12000, bytesPerSecond = 24000;
+    memcpy(legacy->wav.data() + 24, &rate, sizeof(rate));
+    memcpy(legacy->wav.data() + 28, &bytesPerSecond, sizeof(bytesPerSecond));
+    assert(!toneDuration(legacy));
 }
 int main(int argc, char **argv) {
     winrt::init_apartment();
@@ -35,6 +84,29 @@ int main(int argc, char **argv) {
     auto path =
         std::filesystem::temp_directory_path() / (L"DoSoon-test-" + num(GetCurrentProcessId()) + L".db");
     assert(!std::filesystem::exists(path));
+    wchar_t exe[32768]{};
+    GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
+    auto wav = std::filesystem::path(exe).parent_path().parent_path() / L"assets" / L"reminder.wav";
+    auto custom = importTone(wav.wstring());
+    assert(custom->name == L"reminder.wav" && custom->sourceBytes == Id(std::filesystem::file_size(wav)));
+    assert(toneDuration(custom) == 925 && toneDetails(custom).find(L"86.76 KiB") != Text::npos);
+    checkToneLimits(custom, path);
+    auto broken = std::make_shared<Tone>(*custom);
+    broken->wav.pop_back();
+    assert(!toneDuration(broken));
+    {
+        Store db(path.wstring());
+        assert(!db.loadTone());
+        db.saveTone(custom);
+    }
+    {
+        Store db(path.wstring());
+        auto saved = db.loadTone();
+        assert(saved && saved->name == custom->name && saved->wav == custom->wav &&
+               saved->sourceBytes == custom->sourceBytes);
+        db.saveTone(nullptr);
+        assert(!db.loadTone());
+    }
     auto plans = parsePlans(
         LR"({"tasks":[{"title":"交付修改后的模型","steps":["确认仿真参数","发送修改后的模型"]},{"title":"预约会议室","steps":[]}]})");
     assert(plans.size() == 2 && plans[0].steps.size() == 2);
@@ -176,5 +248,5 @@ int main(int argc, char **argv) {
         p.url = L"https://user@example.org/v1/chat/completions";
         assert(!validate(p).empty());
     }
-    std::cout << "PASS: storage, grouping, undo, restart, reminders, cloud parsing and stale results\n";
+    std::cout << "PASS: storage, grouping, undo, restart, reminders, custom audio, cloud parsing and stale results\n";
 }

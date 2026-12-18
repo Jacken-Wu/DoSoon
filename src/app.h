@@ -1,6 +1,7 @@
 #pragma once
 #include "resource.h"
 #include "store.h"
+#include "sound.h"
 #include "cloud.h"
 #include <windows.h>
 #include <windowsx.h>
@@ -11,13 +12,14 @@
 #include <wtsapi32.h>
 #include <shellscalingapi.h>
 #include <memory>
+#include <array>
 #include <set>
 #include <thread>
 #include <filesystem>
 
 inline HINSTANCE instance;
 inline HICON appIcon, smallIcon;
-inline HWND host, panel, card, toast, overlay, previous;
+inline HWND settingsWindow, host, panel, card, toast, overlay, previous;
 inline Text folder;
 inline std::unique_ptr<Store> db;
 inline std::vector<Task> tasks;
@@ -30,11 +32,32 @@ inline bool showLater = false, showDone = false;
 inline std::atomic<unsigned> generation{0};
 inline std::vector<MONITORINFOEXW> screens;
 inline constexpr WORD mods = (HOTKEYF_CONTROL | HOTKEYF_ALT) << 8;
+// Values 0–5 are persisted. Legacy value 6 followed the sidebar.
+enum class Anchor { TopLeft, TopRight, BottomLeft, BottomRight, TopCenter, BottomCenter, Left = 7, Right };
+struct Placement {
+    Anchor anchor;
+    int monitor = 0;
+    std::array<int, 4> margins{28, 28, 28, 28}; // top, bottom, left, right
+};
+inline constexpr int maxMargin = 400;
+RECT windowBounds(RECT work, int width, int height, UINT dpi, const Placement &place, bool sidebar);
+struct PositionEditor {
+    Placement popup{Anchor::BottomRight}, sidebar{Anchor::Right};
+    int page = 0;
+    bool syncing = false;
+    Text popupDevice, sidebarDevice;
+    Placement &current() { return page == 2 ? sidebar : popup; }
+    void init(HWND w);
+    bool handle(HWND w, UINT msg, WPARAM wp, LPARAM lp);
+};
 struct Options {
+    Placement popup{Anchor::BottomRight}, sidebar{Anchor::Right};
+    bool left() const { return sidebar.anchor == Anchor::Left; }
     WORD hot[2] = {mods | 'S', mods | 'D'};
     bool registered[2] = {};
-    int monitor = 0, minutes = 5, days = 7;
-    bool left = false, remind = true, sound = false, privateCard = false, cloud = false, repeat = true;
+    int minutes = 5, days = 7;
+    bool remind = true, sound = false, privateCard = false, cloud = false, repeat = true;
+    TonePtr tone;
     Provider provider;
     Text exclusions;
 };
@@ -49,7 +72,7 @@ inline Task *findTask(Id id) {
     return nullptr;
 }
 inline MONITORINFOEXW screen() {
-    return screens.at(opt.monitor);
+    return screens.at(opt.sidebar.monitor);
 }
 inline int scale(int x, UINT dpi) {
     return MulDiv(x, dpi, 96);
@@ -72,11 +95,12 @@ struct Modal {
     Modal() { busy = true; }
     ~Modal() { busy = last; }
 };
-enum { Tray = WM_APP + 1, Saved, CloudDone, Refresh, Start, OpenList };
+enum { Tray = WM_APP + 1, Saved, CloudDone, Refresh, Start, OpenList, DisplaysChanged };
 enum { Edge = 1, Due, Timeout, ToastEnd, Cleanup, CloudWake, TitleClick };
 void loadOptions();
 void settings();
 bool verifySettings();
+bool verifyTargets(HWND view, PositionEditor &editor);
 void edit(Id task = 0, Id step = 0, bool add = false);
 void detail(const Task &t);
 bool annotate(Text &note, bool upload);
@@ -87,7 +111,7 @@ bool saving();
 Text sourceApp();
 void restore();
 void refresh();
-void position(HWND w, int width, int height, int offset = 0);
+void position(HWND w, int width, int height);
 void openPanel(bool fromCard = false);
 void closePanel();
 void hideCard();
