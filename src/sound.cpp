@@ -147,6 +147,9 @@ void stopReminder() {
     PlaySoundW(nullptr, nullptr, 0);
     playing.reset();
 }
+void playCompletion() {
+    PlaySoundW(MAKEINTRESOURCEW(IDW_COMPLETE), instance, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
+}
 bool playReminder(const TonePtr &tone) {
     stopReminder();
     if (tone && toneDuration(tone)) {

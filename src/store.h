@@ -19,6 +19,9 @@ inline Text num(Id n) {
 struct Step {
     Id id, done;
     Text title;
+    Id parent = 0;
+    int depth = 1;
+    bool branch = false;
 };
 struct Source {
     Id id, created;
@@ -31,12 +34,15 @@ struct Task {
     std::vector<Step> steps;
     bool image;
     int progress() const;
+    int leaves() const;
     Text next() const;
 };
 struct Plan {
     Text title;
-    std::vector<Text> steps;
+    std::vector<Plan> steps;
+    Text event;
 };
+enum class Drop { Before, After, Inside };
 struct Job {
     Id task = 0, rev = 0, tries = 0, after = 0;
     Text file, app, note;
@@ -61,6 +67,10 @@ struct sqlite3;
 class Store {
     sqlite3 *db = nullptr;
     void invalidate(Id task);
+    void syncBranch(Id parent, Id batch = 0);
+    Id append(Id parent, const Text &title, Id origin = 0);
+    void addPlans(Id parent, const std::vector<Plan> &plans, Id origin);
+    Id related(const Job &job, const Plan &plan);
     Id copyTask(Id from, const Text &title, Id done);
 
   public:
@@ -83,12 +93,13 @@ class Store {
     void complete(Id task, bool done);
     void check(Id task, Id step, bool done);
     void rename(Id task, const Text &title, Id step = 0);
-    void addStep(Id task, const Text &title);
-    void removeStep(Id task, Id step);
+    Id addStep(Id task, const Text &title, Id parent = 0);
+    bool move(Id from, Id target, Drop where);
+    bool moveMany(const Ids &ordered, Id target, Drop where);
+    void eraseMany(const Ids &roots, size_t expected);
     void moveStep(Id task, Id step, int delta);
     void split(Id task, Id step);
     void merge(const Ids &tasks);
-    void erase(Id task);
     std::vector<Source> expired(Id cutoff);
     void forget(Id source);
     Job job();

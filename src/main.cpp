@@ -124,6 +124,15 @@ void edge() {
     auto tick = GetTickCount64();
     bool dragging = down(VK_LBUTTON) || down(VK_RBUTTON) || down(VK_MBUTTON);
     bool esc = down(VK_ESCAPE);
+    if (GetCapture() == panel) {
+        if (esc || !dragging)
+            cancelDrag();
+        else
+            dragTick();
+        wasEscape = esc;
+        leftAt = 0;
+        return;
+    }
     auto r = screen().rcMonitor;
     POINT p{};
     if (!GetCursorPos(&p))
@@ -270,6 +279,8 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DISPLAYCHANGE:
+            if (capturing)
+                SendMessage(overlay, WM_KEYDOWN, VK_ESCAPE, 0);
             closePanel();
             hideCard();
             enumerate();
@@ -322,6 +333,8 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 hideCard();
             return 0;
         case WM_MOUSEMOVE:
+            if (w == panel && GetCapture() == panel)
+                click(w, msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             if (w != toast) {
                 TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, w, 0};
                 TrackMouseEvent(&t);
@@ -329,6 +342,11 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     entered = true;
                 redraw(w);
             }
+            return 0;
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            if (w == panel)
+                cancelDrag();
             return 0;
         case WM_MOUSELEAVE:
             redraw(w);
@@ -344,7 +362,7 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDBLCLK:
         case WM_RBUTTONUP:
             if (!busy && w != toast)
-                click(w, msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                click(w, msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, wp);
             return 0;
         }
     }
@@ -426,8 +444,8 @@ void openPanel(bool fromCard) {
         return;
     if (!visible(panel))
         openedByEdge = false;
-    if (!fromCard)
-        priority.clear();
+    scrollTarget = fromCard && !showing.empty() ? showing.front() : 0;
+    expandedDone.clear();
     hideCard();
     entered = false;
     leftAt = 0;
@@ -441,6 +459,7 @@ void closePanel() {
     if (!visible(panel))
         return;
     KillTimer(host, TitleClick);
+    cancelDrag();
     ShowWindow(panel, SW_HIDE);
     waitForLeave = true;
     if (openedByEdge && opt.repeat && opt.remind) {
@@ -449,7 +468,7 @@ void closePanel() {
     }
     openedByEdge = false;
     selected.clear();
-    priority.clear();
+    selectionAnchor = 0;
     hovered = leftAt = 0;
     confirm = 0;
     arm();
@@ -516,6 +535,13 @@ void startCloud() {
 void refresh() {
     db->syncReminders(opt.repeat, now());
     tasks = db->list(now());
+    // Manual choices apply only while the node stays in the same completion state.
+    auto syncFold = [](Id id, Id done) { (done ? folded : expandedDone).erase(id); };
+    for (auto &t : tasks) {
+        syncFold(t.id, t.done);
+        for (auto &s : t.steps)
+            syncFold(s.id, s.done);
+    }
     updateTray(NIM_MODIFY);
     if (visible(panel))
         redraw(panel);
@@ -595,7 +621,8 @@ void trayMenu() {
         SetForegroundWindow(host);
         POINT p;
         GetCursorPos(&p);
-        id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, host, nullptr);
+        id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                            p.x, p.y, 0, host, nullptr);
         DestroyMenu(menu);
         PostMessage(host, WM_NULL, 0, 0);
         if (old)
@@ -657,6 +684,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
         card = window(WS_EX_NOACTIVATE);
         toast = window(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
         overlay = window(0);
+        SetWindowLongPtr(overlay, GWL_STYLE, GetWindowLongPtr(overlay, GWL_STYLE) | WS_CLIPCHILDREN);
         if (timerTest) {
             // Use the actual timer and message pump, but suppress presentation and persistent data.
             db->save({0, now() - 60, L"测试", L"五分钟提醒", L""}, false);
@@ -726,22 +754,25 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
                     result = 15;
             }
             DestroyMenu(menu);
-            auto wave = FindResourceW(h, MAKEINTRESOURCEW(IDW_REMINDER), L"WAVE");
-            if (!wave || SizeofResource(h, wave) <= 44)
-                result = 16;
+            for (int sound : {IDW_REMINDER, IDW_COMPLETE}) {
+                auto wave = FindResourceW(h, MAKEINTRESOURCEW(sound), L"WAVE");
+                if (!wave || SizeofResource(h, wave) <= 44)
+                    result = 16;
+            }
             if (!verifySettings())
                 result = 8;
-            for (int i : {101, 102, 103, 104}) {
-                auto dialog = CreateDialogW(h, MAKEINTRESOURCE(i), host, nullptr);
+            if (!verifyCapture(false))
+                result = 25;
+            for (int i : {101, 102, 103, IDD_PROMPT}) {
+                auto dialog = CreateDialogW(h, MAKEINTRESOURCE(i), nullptr, nullptr);
                 if (!dialog || !GetDlgItem(dialog, IDOK))
                     result = 2;
                 if (i == 102 && (!GetDlgItem(dialog, 11) || !GetDlgItem(dialog, 12)))
                     result = 3;
-                if (i == 102 && (!(GetWindowLongPtr(dialog, GWL_EXSTYLE) & WS_EX_APPWINDOW) ||
-                                 !GetDlgItem(dialog, 27)))
+                if (!(GetWindowLongPtr(dialog, GWL_EXSTYLE) & WS_EX_APPWINDOW) ||
+                    !(GetWindowLongPtr(dialog, GWL_STYLE) & WS_MINIMIZEBOX) ||
+                    (i == 102 && !GetDlgItem(dialog, 27)))
                     result = 5;
-                if (i == 104 && !GetDlgItem(dialog, 10))
-                    result = 6;
                 if (dialog)
                     DestroyWindow(dialog);
             }

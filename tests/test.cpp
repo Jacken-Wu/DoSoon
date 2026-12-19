@@ -4,6 +4,7 @@
 #include <cassert>
 #include <iostream>
 #include <windows.h>
+#include <winsqlite/winsqlite3.h>
 #include <winrt/base.h>
 #include <filesystem>
 #include <fstream>
@@ -61,13 +62,252 @@ void checkToneLimits(const TonePtr &source, std::filesystem::path file) {
     memcpy(legacy->wav.data() + 28, &bytesPerSecond, sizeof(bytesPerSecond));
     assert(!toneDuration(legacy));
 }
+void checkTree(const std::filesystem::path &path) {
+    sqlite3 *legacy = nullptr;
+    assert(sqlite3_open16(path.c_str(), &legacy) == SQLITE_OK);
+    assert(sqlite3_exec(legacy, R"(
+        CREATE TABLE task(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,created INTEGER,
+            done INTEGER DEFAULT 0,seen INTEGER DEFAULT 0,due INTEGER,later INTEGER DEFAULT 0,
+            rev INTEGER DEFAULT 0,unclear INTEGER DEFAULT 0);
+        CREATE TABLE step(id INTEGER PRIMARY KEY,task INTEGER REFERENCES task ON DELETE CASCADE,
+            title TEXT,pos INTEGER,done INTEGER DEFAULT 0,batch INTEGER DEFAULT 0);
+        INSERT INTO task(title,created,due) VALUES('旧任务',10,310);
+        INSERT INTO step VALUES(1,1,'后',2,0,0),(2,1,'前',1,50,0);
+    )", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(legacy);
+    Id root, phase, leaf;
+    {
+        Store db(path.wstring());
+        auto migrated = task(db, 1);
+        assert(migrated.steps.size() == 2 && migrated.steps[0].title == L"后" &&
+               migrated.steps.back().title == L"前" && migrated.progress() == 1);
+        root = db.save({0, 60, L"聊天", L"项目", L"a.png"}, false);
+        phase = db.addStep(root, L"阶段");
+        auto middle = db.addStep(root, L"子任务", phase);
+        leaf = db.addStep(root, L"执行", middle);
+        auto last = db.addStep(root, L"检查", middle);
+        assert(task(db, root).steps.back().depth == 3 && task(db, root).leaves() == 2);
+        db.check(root, leaf, true);
+        db.check(root, phase, true);
+        assert(task(db, root).done);
+        db.check(root, phase, false);
+        assert(task(db, root).progress() == 1 && task(db, root).next() == L"检查");
+        db.check(root, leaf, false);
+        db.complete(root, true);
+        db.check(root, last, false);
+        db.complete(root, true);
+        db.complete(root, false);
+        assert(task(db, root).progress() == 1 && task(db, root).next() == L"检查");
+        assert(!db.move(root, leaf, Drop::Inside) && !db.move(phase, last, Drop::Before));
+        assert(db.move(last, leaf, Drop::Before) && task(db, root).steps[2].id == last);
+        assert(db.move(phase, 1, Drop::Inside) && task(db, root).steps.empty());
+        assert(db.sources(1).size() == 1 && task(db, 1).steps.size() == 6);
+        assert(db.move(root, phase, Drop::Inside) && db.list(now()).size() == 1);
+        db.check(1, root, true);
+        assert(db.expired(now()).empty() && task(db, 1).image);
+        db.check(1, root, false);
+        assert(db.move(root, 1, Drop::Before) && db.list(now()).front().id == root);
+        assert(db.move(phase, root, Drop::Inside));
+    }
+    {
+        Store db(path.wstring());
+        auto list = db.list(now() + 999);
+        assert(list.size() == 2 && list[0].id == root && list[1].steps.size() == 2);
+        assert(list.front().steps.back().id == leaf && db.sources(root).size() == 1);
+        db.eraseMany({phase}, 4);
+        assert(task(db, root).steps.empty() && task(db, 1).steps.size() == 2);
+    }
+    std::filesystem::remove(path);
+}
+void checkGroupMove() {
+    Store db(L":memory:");
+    auto a = db.save({0, 10, L"速记", L"A", L""}, false);
+    auto b = db.save({0, 11, L"速记", L"B", L""}, false);
+    auto c = db.save({0, 12, L"速记", L"C", L""}, false);
+    auto d = db.save({0, 13, L"速记", L"D", L""}, false);
+    auto child = db.addStep(c, L"子项");
+    auto leaf = db.addStep(c, L"子步骤", child);
+    auto other = db.addStep(a, L"另一步骤");
+    auto pending = db.save({0, 14, L"截图", L"", L"pending.png"}, true);
+    assert(!db.moveMany({a, c}, leaf, Drop::Inside));
+    assert(!db.moveMany({a, pending}, b, Drop::Inside));
+    assert(task(db, a).steps.size() == 1 && task(db, b).steps.empty());
+    assert(db.moveMany({a, c}, d, Drop::After));
+    auto list = db.list(now());
+    assert(list[0].id == b && list[1].id == d && list[2].id == a && list[3].id == c);
+    assert(db.moveMany({other, child, leaf}, b, Drop::Inside));
+    auto group = task(db, b);
+    assert(group.steps.size() == 3 && group.steps[0].id == other && group.steps[1].id == child &&
+           group.steps[2].parent == child && group.steps[2].depth == 2);
+    assert(task(db, a).steps.empty() && task(db, c).steps.empty());
+    db.check(b, other, true);
+    assert(db.moveMany({child, other}, d, Drop::Inside));
+    group = task(db, d);
+    assert(group.steps.size() == 3 && group.steps[0].id == child && group.steps.back().done);
+    assert(db.moveMany({child, other}, a, Drop::Before));
+    list = db.list(now());
+    assert(list[2].id == child && list[3].id == a && list.back().id == other);
+}
+void checkGroupDeletion() {
+    Store db(L":memory:");
+    auto a = db.save({0, 10, L"聊天", L"A", L"a.png"}, false);
+    auto b = db.save({0, 11, L"速记", L"B", L""}, false);
+    auto c = db.save({0, 12, L"聊天", L"C", L"c.png"}, true);
+    auto keep = db.addStep(a, L"保留");
+    auto branch = db.addStep(a, L"分支");
+    db.addStep(a, L"子项", branch);
+    auto other = db.addStep(b, L"其他步骤");
+    auto job = db.job();
+    assert(job.task == c);
+    try {
+        db.eraseMany({other, c, branch}, 3); // Unexpected additional child, roll back all changes.
+        assert(false);
+    } catch (const std::runtime_error &) {
+        assert(db.job().task == c && task(db, a).steps.size() == 3 && task(db, b).steps.size() == 1);
+    }
+    db.eraseMany({other, c, branch}, 4);
+    db.resolve(job, {{L"过期结果", {}, {}}});
+    assert(db.list(now()).size() == 2 && !db.job().task && task(db, b).steps.empty());
+    assert(task(db, a).steps.size() == 1 && task(db, a).steps.front().id == keep);
+    assert(db.sources(a).size() == 1 && db.sources(a).front().file == L"a.png");
+    auto expired = db.expired(now());
+    assert(expired.size() == 1 && expired[0].file == L"c.png");
+}
+void checkCompletionOrder() {
+    Store db(L":memory:");
+    auto a = db.save({0, 10, L"速记", L"A", L""}, false);
+    auto b = db.save({0, 11, L"速记", L"B", L""}, false);
+    auto phase = db.addStep(a, L"阶段");
+    auto sibling = db.addStep(a, L"收尾");
+    auto x = db.addStep(a, L"X", phase);
+    auto y = db.addStep(a, L"Y", phase);
+    auto z = db.addStep(a, L"Z", phase);
+    auto order = [&] {
+        Ids ids;
+        auto tree = task(db, a);
+        for (auto &s : tree.steps)
+            ids.push_back(s.id);
+        return ids;
+    };
+    db.check(a, y, true);
+    db.check(a, x, true);
+    assert(order() == Ids({phase, z, y, x, sibling}));
+    db.moveStep(a, x, -1);
+    assert(order() == Ids({phase, z, x, y, sibling}));
+    db.check(a, z, true);
+    assert(order() == Ids({sibling, phase, x, y, z}));
+    db.check(a, z, false);
+    assert(order() == Ids({phase, z, x, y, sibling}));
+    db.check(a, x, false);
+    db.check(a, y, false);
+    assert(order() == Ids({phase, x, y, z, sibling}));
+    db.complete(b, true);
+    db.complete(a, true);
+    assert(db.list(now()).back().id == a);
+    db.complete(a, false);
+    assert(db.list(now()).front().id == a && order() == Ids({phase, x, y, z, sibling}));
+}
+void checkRelated() {
+    Store db(L":memory:");
+    auto capture = [&](Id at, Text app, Text json) {
+        auto id = db.save({0, at, app, L"", num(at) + L".png"}, true);
+        db.resolve(db.job(), parsePlans(json));
+        return id;
+    };
+    Text first = LR"({"tasks":[{"title":"提交报价","event":"A订单-123","steps":[{"title":"报价","steps":["核对单价","计算总价"]}]}]})";
+    Text follow = LR"({"tasks":[{"title":"更新报价","event":"A订单-123","steps":[{"title":"报价","steps":["核对单价","发出报价"]}]}]})";
+    auto id = capture(100, L"聊天", first);
+    db.check(id, task(db, id).steps[1].id, true);
+    capture(200, L"聊天", follow);
+    auto t = task(db, id);
+    assert(db.list(200).size() == 1 && db.sources(id).size() == 2 && t.steps.size() == 4);
+    assert(t.progress() == 1 && t.steps[2].title == L"发出报价" && t.steps[2].depth == 2 &&
+           t.steps.back().title == L"核对单价" && t.steps.back().done);
+    capture(210, L"邮件", first);
+    capture(220, L"聊天", LR"({"tasks":[{"title":"提交报价","event":"B订单-456","steps":[]}]})");
+    capture(90000, L"聊天", first);
+    assert(db.list(90000).size() == 4);
+    db.complete(id, true);
+    capture(230, L"聊天", first);
+    assert(db.list(230).size() == 5);
+    Text plain = LR"({"tasks":[{"title":"小组周报核对归档","steps":["发给组员"]}]})";
+    auto old = capture(300, L"编辑器", plain);
+    capture(310, L"编辑器", plain);
+    assert(db.sources(old).size() == 2 && task(db, old).steps.size() == 1);
+    Text unrelated = LR"({"tasks":[{"title":"查收","steps":[]}]})";
+    auto one = capture(320, L"编辑器", unrelated);
+    auto two = capture(330, L"编辑器", unrelated);
+    assert(task(db, one).id != task(db, two).id);
+}
+void checkReviewBatches() {
+    Store db(L":memory:");
+    auto capture = [&](Id at, Text note, const std::vector<Plan> &plans) {
+        auto id = db.save({0, at, L"ChatGPT", note, num(at) + L".png"}, true);
+        db.resolve(db.job(), plans);
+        return id;
+    };
+    auto first = parsePlans(LR"({"tasks":[{"title":"测试新版 DoSoon.exe 的六项改动","event":"","steps":["长文本显示","AI 跨截图归纳"]}]})");
+    auto next = parsePlans(LR"({"tasks":[{"title":"检查新版 DoSoon.exe 的三项改动功能","event":"新版 DoSoon.exe 三项改动","steps":[{"title":"检查完成提示音功能","steps":["确认单次提示音"]}]}]})");
+    auto id = capture(100, L"测试这几项功能", first);
+    auto original = task(db, id).steps.front().id;
+    db.check(id, original, true);
+    capture(100 + 7008, L"检查功能", next);
+    auto merged = task(db, id);
+    assert(db.list(now()).size() == 1 && merged.progress() == 1 && merged.leaves() == 3);
+    assert(merged.steps.back().id == original && merged.steps.back().done);
+    assert(db.sources(id).size() == 2 && db.sources(original).size() == 1);
+    auto added = db.sources(merged.steps[2].id);
+    assert(added.size() == 1 && added[0].note == L"检查功能");
+
+    capture(7200, L"复测", {{L"验证 DoSoon 的 2 项功能", {{L"查看任务栏"}}, L"DoSoon 功能测试"}});
+    assert(db.list(now()).size() == 1 && task(db, id).leaves() == 4);
+    capture(7300, L"", {{L"检查新版 DoSoon.exe 的三项改动功能", {}, L"工单-12345"}});
+    capture(7400, L"", {{L"检查新版 DoSoon.exe 的内存占用", {}, L""}});
+    capture(7500, L"", {{L"发布新版 DoSoon.exe 的六项改动", {}, L""}});
+    capture(7600, L"", {{L"检查新版 Other.exe 的三项改动功能", {}, L""}});
+    capture(7700, L"", {{L"测试 Atlas v1.2 的六项改动", {}, L""}});
+    capture(7800, L"", {{L"验证 Atlas v1.3 的三项改动", {}, L""}});
+    assert(db.list(now()).size() == 7);
+    capture(7810, L"", {{L"测试 Orbit v1 3项改动"}});
+    capture(7820, L"", {{L"检查 Orbit v2 6项功能"}});
+    assert(db.list(now()).size() == 9);
+
+    // Two plausible targets are ambiguous, even if one was created first.
+    capture(7900, L"", {{L"测试 ToolKit 的三项改动"}, {L"检查 ToolKit 的六项功能"}});
+    capture(8000, L"", {{L"验收 ToolKit 的两项改动"}});
+    assert(db.list(now()).size() == 12);
+}
+void checkThinking() {
+    auto deep = preset(0);
+    assert(thinkingFields(deep) == R"("thinking":{"type":"disabled"},)");
+    deep.effort = L"low";
+    assert(thinkingFields(deep) == R"("thinking":{"type":"enabled"},"reasoning_effort":"low",)");
+    deep.effort = L"default";
+    assert(thinkingFields(deep).empty());
+    auto glm = preset(2);
+    glm.effort = L"on";
+    assert(thinkingFields(glm) == R"("thinking":{"type":"enabled"},)");
+    auto kimi = preset(3);
+    kimi.effort = L"none";
+    assert(thinkingFields(kimi).empty());
+    kimi.effort = L"max";
+    assert(thinkingFields(kimi) == R"("reasoning_effort":"max",)");
+    assert(ollamaLevels(LR"({"thinking":{"values":[false]}})").size() == 1);
+    auto named = ollamaLevels(LR"({"thinking":{"values":["low","medium","high"]}})");
+    assert(named.size() == 4 && named[2] == L"medium");
+    auto toggles = ollamaLevels(LR"({"thinking":{"values":[false,true]}})");
+    assert(toggles.size() == 3 && toggles.back() == L"on");
+}
 int main(int argc, char **argv) {
     winrt::init_apartment();
+    checkThinking();
     if (argc == 2) {
         // A synthetic image and a disposable loopback endpoint supplied by mock_api.py.
         Provider local = preset(4);
         local.url = L"http://127.0.0.1:" + num(std::stoi(argv[1])) + L"/v1/chat/completions";
         local.model = L"demo";
+        local.effort = L"medium";
+        local.prompt = L"标题用\"动词\"开头。\r\n保留路径 C:\\demo";
         assert(probe(local, L"demo-key").find(L"成功") != Text::npos);
         assert(probe(local, L"wrong").find(L"认证失败") != Text::npos);
         Job job;
@@ -77,13 +317,22 @@ int main(int argc, char **argv) {
         std::atomic<unsigned> gen{1};
         auto result = request(job, local, gen, 1);
         assert(result.success && result.plans.size() == 1 && result.plans[0].title == L"复核报价");
-        std::cout << "PASS: loopback image test, bad key, screenshot annotation and response"
+        local.prompt.clear();
+        local.effort = L"default";
+        assert(request(job, local, gen, 1).success);
+        std::cout << "PASS: loopback image test, bad key, custom/default prompts, annotation and response"
                   << std::endl;
         return 0;
     }
     auto path =
         std::filesystem::temp_directory_path() / (L"DoSoon-test-" + num(GetCurrentProcessId()) + L".db");
     assert(!std::filesystem::exists(path));
+    checkTree(path);
+    checkCompletionOrder();
+    checkGroupMove();
+    checkGroupDeletion();
+    checkRelated();
+    checkReviewBatches();
     wchar_t exe[32768]{};
     GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
     auto wav = std::filesystem::path(exe).parent_path().parent_path() / L"assets" / L"reminder.wav";
@@ -163,7 +412,7 @@ int main(int argc, char **argv) {
         assert(task(db, a).title == L"人工修改");
         a = db.save(shot, true);
         job = db.job();
-        db.erase(a);
+        db.eraseMany({a}, 1);
         db.resolve(job, plans);
         assert(db.list(now()).size() == 3);
         a = db.save(shot, true);
@@ -248,5 +497,5 @@ int main(int argc, char **argv) {
         p.url = L"https://user@example.org/v1/chat/completions";
         assert(!validate(p).empty());
     }
-    std::cout << "PASS: storage, grouping, undo, restart, reminders, custom audio, cloud parsing and stale results\n";
+    std::cout << "PASS: migration, nested moves, screenshot grouping, undo, restart, reminders, audio and cloud\n";
 }

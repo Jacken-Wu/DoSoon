@@ -141,9 +141,11 @@ int benchmark() {
     KillTimer(host, Edge);
     auto id = db->save({0, now() - 600, L"微信", L"", L"demo.png"}, false);
     db->rename(id, L"交付修改后的模型");
-    db->addStep(id, L"确认仿真参数");
-    db->addStep(id, L"发送修改后的模型");
-    db->check(id, 1, true);
+    auto first = db->addStep(id, L"确认仿真参数");
+    auto phase = db->addStep(id, L"验证并交付");
+    db->addStep(id, L"检查模型在不同工况下的仿真结果，并整理成一份便于对照的报告", phase);
+    db->addStep(id, L"发送修改后的模型", phase);
+    db->check(id, first, true);
     for (int i = 1; i < 100; i++) {
         Id task = db->save({0, now() - 120 + i, L"速记",
                             i == 1   ? L"取快递"
@@ -154,18 +156,19 @@ int benchmark() {
         if (i > 2 && i < 8)
             db->defer({task}, now() + 300);
     }
-    showing = {1, 2, 3};
+    auto list = db->list(now());
+    showing = {id, list[1].id, list[2].id};
     auto panelDpi = GetDpiForWindow(panel);
     SetWindowPos(panel, nullptr, 0, 0, scale(408, panelDpi), scale(760, panelDpi),
                  SWP_NOACTIVATE | SWP_NOZORDER);
     snapshot(panel, 408, 760, L"sidebar.png", report);
     snapshot(card, 360, 261, L"reminder.png", report);
     // Exercise the actual hit targets. The render above used 144 dpi, so pass physical points.
-    auto tap = [](HWND w, int x, int y) {
+    auto tap = [](HWND w, int x, int y, WPARAM keys = 0) {
         auto dpi = GetDpiForWindow(w);
         POINT p{scale(x, dpi), scale(y, dpi)};
-        click(w, WM_LBUTTONDOWN, p);
-        click(w, WM_LBUTTONUP, p);
+        click(w, WM_LBUTTONDOWN, p, keys);
+        click(w, WM_LBUTTONUP, p, keys);
     };
     tap(panel, 350, 94);
     if (confirm != 1 || findTask(1)->done)
@@ -174,9 +177,143 @@ int benchmark() {
     if (!folded.count(1) || findTask(1)->done)
         return 5;
     tap(card, 255, 223);
-    if (!findTask(1)->later || !findTask(2)->later || !findTask(3)->later || findTask(9)->later)
+    if (!findTask(id)->later || !findTask(list[1].id)->later || !findTask(list[2].id)->later ||
+        findTask(list[8].id)->later)
         return 6;
     report << "button tests OK" << std::endl;
+    if (findTask(id)->steps.back().id != first)
+        return 23;
+    db->check(id, first, false);
+    tasks = db->list(now());
+    if (findTask(id)->steps.front().id != first)
+        return 24;
+    folded.clear();
+    auto drag = [&](int fromY, int toY, int toX = 115) {
+        RECT bounds{};
+        GetClientRect(panel, &bounds);
+        auto dc = GetDC(panel);
+        render(panel, dc, bounds, panelDpi);
+        ReleaseDC(panel, dc);
+        POINT from{scale(115, panelDpi), scale(fromY, panelDpi)};
+        POINT to{scale(toX, panelDpi), scale(toY, panelDpi)};
+        click(panel, WM_LBUTTONDOWN, from);
+        click(panel, WM_MOUSEMOVE, to);
+        click(panel, WM_LBUTTONUP, to);
+    };
+    // A root over a third-level row can join the second level by moving left.
+    drag(333, 245, 57);
+    if (findTask(list[1].id) || findTask(id)->steps.back().id != list[1].id ||
+        findTask(id)->steps.back().depth != 1)
+        return 20;
+    drag(333, 260, 76);
+    if (findTask(id)->steps[3].id != list[1].id || findTask(id)->steps[3].depth != 2)
+        return 21;
+    drag(290, 245, 38);
+    if (tasks[1].id != list[1].id || findTask(id)->steps.size() != 4)
+        return 22;
+    drag(199, 350); // Move the entire phase into the next task.
+    if (findTask(id)->steps.size() != 1 || findTask(list[1].id)->steps.size() != 3)
+        return 17;
+    drag(275, 80); // Lift the phase above the original task.
+    if (tasks.front().id != phase || tasks.front().steps.size() != 2)
+        return 18;
+    drag(90, 155); // Cannot drop a task inside itself.
+    if (tasks.front().id != phase || tasks.front().steps.size() != 2)
+        return 19;
+    report << "drag tests OK" << std::endl;
+    // Completing the last action folds its ancestors. The arrow can still reveal them.
+    auto children = findTask(phase)->steps;
+    db->check(phase, children.front().id, true);
+    db->check(phase, children.back().id, true);
+    refresh();
+    if (!isFolded(phase, findTask(phase)->done != 0))
+        return 26;
+    db->complete(phase, false);
+    refresh();
+    if (isFolded(phase, findTask(phase)->done != 0))
+        return 27;
+    db->check(phase, children.front().id, false);
+    db->move(phase, id, Drop::Inside);
+    db->check(id, phase, true);
+    refresh();
+    auto repaint = [&] {
+        RECT bounds{};
+        GetClientRect(panel, &bounds);
+        auto dc = GetDC(panel);
+        render(panel, dc, bounds, panelDpi);
+        ReleaseDC(panel, dc);
+    };
+    repaint();
+    tap(panel, 41, 199);
+    if (!expandedDone.count(phase) || isFolded(phase, true))
+        return 28;
+    db->check(id, phase, false);
+    refresh();
+    if (expandedDone.count(phase) || isFolded(phase, false))
+        return 29;
+    report << "completion folding OK" << std::endl;
+    folded.insert(id);
+    repaint();
+    tap(panel, 115, 244, MK_CONTROL);
+    tap(panel, 115, 94, MK_SHIFT);
+    if (selected != std::set<Id>{id, list[1].id, list[2].id})
+        return 30;
+    tap(panel, 115, 169, MK_SHIFT);
+    if (selected != std::set<Id>{list[1].id, list[2].id})
+        return 31;
+    tap(panel, 115, 394, MK_SHIFT | MK_CONTROL);
+    if (selected != std::set<Id>{list[1].id, list[2].id, list[3].id, list[4].id})
+        return 32;
+    tap(panel, 115, 244, MK_CONTROL);
+    tap(panel, 115, 394, MK_CONTROL);
+    drag(319, 105); // Drag from the last selected row into the folded first task.
+    auto &steps = findTask(id)->steps;
+    if (folded.count(id) || steps.size() != 6 || steps[4].id != list[1].id || steps[5].id != list[3].id)
+        return 33;
+    folded.insert(phase);
+    repaint();
+    tap(panel, 115, 164, MK_CONTROL);
+    tap(panel, 115, 235, MK_SHIFT);
+    if (selected != std::set<Id>{first, phase, list[1].id})
+        return 34;
+    drag(164, 286, 57); // Align with the last sibling's title, skipping the hidden descendants.
+    auto &after = findTask(id)->steps;
+    if (after.size() != 6 || after[0].id != list[3].id || after[1].id != first ||
+        after[2].id != phase || after[3].parent != phase || after[5].id != list[1].id ||
+        after[1].parent != id || after[2].parent != id || after[5].parent != id)
+        return 35;
+    repaint();
+    tap(panel, 115, 94, MK_SHIFT);
+    if (selected != std::set<Id>{id, list[3].id, first})
+        return 36;
+    drag(199, 235); // No part of the selection may move into its own subtree.
+    if (!findTask(id) || findTask(id)->steps[1].parent != id || selected.size() != 3)
+        return 37;
+    drag(199, 335); // Dragging a selected child carries its selected parent once.
+    auto dest = findTask(list[2].id);
+    if (findTask(id) || !dest || dest->steps.size() != 7 || dest->steps[0].id != id ||
+        dest->steps[1].parent != id || dest->steps[2].parent != id)
+        return 38;
+    report << "range selection and group drag OK" << std::endl;
+    auto single = planDeletion({first});
+    if (single.roots != Ids{first} || single.total != 1 ||
+        single.details.find(L"确认仿真参数") == Text::npos ||
+        single.details.find(dest->title) == Text::npos || !verifyDeletionDialog(single))
+        return 39;
+    auto batch = planDeletion({phase, children.front().id, list[4].id});
+    if (batch.roots != Ids{phase, list[4].id} || batch.total != 4 ||
+        batch.summary.find(L"已选 3 项") == Text::npos ||
+        batch.details.find(children.back().title) == Text::npos ||
+        batch.details.find(L"随同删除") == Text::npos || !verifyDeletionDialog(batch))
+        return 40;
+    db->eraseMany(batch.roots, batch.total);
+    refresh();
+    if (findTask(list[4].id) || findTask(list[2].id)->steps.size() != 4)
+        return 41;
+    report << "single and batch deletion dialogs OK" << std::endl;
+    if (!verifyCapture(true))
+        return 25;
+    report << "capture editor OK" << std::endl;
     auto baseline = memory();
     crops(report);
     if (GetEnvironmentVariableW(L"DOSOON_COOLDOWN", nullptr, 0)) {

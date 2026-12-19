@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <winsqlite/winsqlite3.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <string_view>
 
 namespace {
 void require(bool ok) {
@@ -68,6 +70,31 @@ CREATE TABLE IF NOT EXISTS job(task INTEGER PRIMARY KEY REFERENCES task ON DELET
  tries INTEGER DEFAULT 0,after INTEGER DEFAULT 0);
 )",
                              nullptr, nullptr, nullptr) == SQLITE_OK);
+        transaction([&] {
+            auto column = [&](const char *table, const char *name, const char *sql) {
+                if (sqlite3_table_column_metadata(db, nullptr, table, name, nullptr, nullptr,
+                                                  nullptr, nullptr, nullptr) != SQLITE_OK)
+                    run(db, sql);
+            };
+            column("task", "parent", "ALTER TABLE task ADD COLUMN parent INTEGER NOT NULL DEFAULT 0");
+            column("task", "batch", "ALTER TABLE task ADD COLUMN batch INTEGER NOT NULL DEFAULT 0");
+            column("task", "donePos", "ALTER TABLE task ADD COLUMN donePos INTEGER NOT NULL DEFAULT 0");
+            column("task", "pos", "ALTER TABLE task ADD COLUMN pos INTEGER");
+            column("task", "event", "ALTER TABLE task ADD COLUMN event TEXT DEFAULT ''");
+            run(db, "CREATE INDEX IF NOT EXISTS siblings ON task(parent,pos)");
+            // Copy once. The legacy step table remains intact. All new nodes share one ID space.
+            if (get(L"treeVersion").empty()) {
+                Query old(db, "SELECT id,task,title,done,batch FROM step ORDER BY task,pos,id");
+                while (old.row()) {
+                    Id id = append(old.n(1), old.str(2));
+                    run(db, "UPDATE task SET done=?,batch=? WHERE id=?", old.n(3),
+                        old.n(4) ? old.n(1) : 0, id);
+                    if (old.n(4))
+                        run(db, "UPDATE task SET batch=id WHERE id=? AND done<>0", old.n(1));
+                }
+                set(L"treeVersion", L"1");
+            }
+        });
     } catch (...) {
         sqlite3_close(db);
         throw;
@@ -133,28 +160,27 @@ Id Store::save(const Source &s, bool upload) {
     });
     return id;
 }
+int Task::leaves() const {
+    return int(std::count_if(steps.begin(), steps.end(), [](auto &s) { return !s.branch; }));
+}
 int Task::progress() const {
-    return int(std::count_if(steps.begin(), steps.end(), [](auto &s) { return s.done != 0; }));
+    return int(std::count_if(steps.begin(), steps.end(), [](auto &s) { return !s.branch && s.done; }));
 }
 Text Task::next() const {
     for (auto &s : steps)
-        if (!s.done)
+        if (!s.branch && !s.done)
             return s.title;
     return {};
 }
-std::vector<Task> Store::list(Id at) {
+std::vector<Task> Store::list(Id) {
     std::vector<Task> out;
-    std::unordered_map<Id, size_t> index;
     Query q(db,
             R"(SELECT t.id,t.created,t.done,t.due,t.seen,t.later,j.after>=0,j.after<0,t.unclear,t.title,
  (SELECT CASE WHEN file='' AND note<>'' THEN '速记' ELSE app END FROM source s JOIN link l ON s.id=l.source WHERE l.task=t.id LIMIT 1),
  EXISTS(SELECT 1 FROM source s JOIN link l ON s.id=l.source WHERE l.task=t.id AND file<>'')
- FROM task t LEFT JOIN job j ON t.id=j.task
- ORDER BY CASE WHEN t.done THEN 3 WHEN t.later AND t.due>? THEN 2 WHEN t.due>0 AND t.due<=? THEN 0 ELSE 1 END,
- CASE WHEN t.done THEN -t.done WHEN t.due>0 AND t.due<=? THEN t.due ELSE t.created END,t.id)",
-            at, at, at);
+ FROM task t LEFT JOIN job j ON t.id=j.task WHERE t.parent=0
+ ORDER BY t.done<>0,t.donePos,coalesce(t.pos,t.id),t.id)");
     while (q.row()) {
-        index[q.n(0)] = out.size();
         out.push_back({q.n(0),
                        q.n(1),
                        q.n(2),
@@ -169,14 +195,51 @@ std::vector<Task> Store::list(Id at) {
                        {},
                        !!q.n(11)});
     }
-    Query steps(db, "SELECT task,id,done,title FROM step ORDER BY task,pos,id");
-    while (steps.row())
-        out.at(index.at(steps.n(0))).steps.push_back({steps.n(1), steps.n(2), steps.str(3)});
+    // Materialize preorder without recursive UI calls, even for very deep trees.
+    std::unordered_map<Id, std::vector<Step>> children;
+    Query steps(db, "SELECT id,done,title,parent,EXISTS(SELECT 1 FROM source s JOIN link l ON s.id=l.source "
+                    "WHERE l.task=t.id AND s.file<>'') FROM task t WHERE parent<>0 "
+                    "ORDER BY parent,(done<>0) DESC,donePos DESC,pos DESC,id DESC");
+    std::unordered_set<Id> images;
+    while (steps.row()) {
+        Id parent = steps.n(3);
+        if (steps.n(4))
+            images.insert(steps.n(0));
+        children[parent].push_back({steps.n(0), steps.n(1), steps.str(2), parent});
+    }
+    for (auto &t : out) {
+        auto roots = children.find(t.id);
+        if (roots == children.end())
+            continue;
+        auto stack = std::move(roots->second);
+        while (!stack.empty()) {
+            t.steps.push_back(std::move(stack.back()));
+            stack.pop_back();
+            auto &s = t.steps.back();
+            t.image = t.image || images.count(s.id);
+            auto it = children.find(s.id);
+            if (it == children.end())
+                continue;
+            s.branch = true;
+            for (auto &child : it->second) {
+                child.depth = s.depth + 1;
+                stack.push_back(std::move(child));
+            }
+        }
+    }
     return out;
+}
+namespace {
+constexpr auto branch = "WITH RECURSIVE tree(id) AS (SELECT id FROM task WHERE id=? UNION ALL "
+                        "SELECT t.id FROM task t JOIN tree ON t.parent=tree.id) ";
+std::string inTree(const char *sql) {
+    return std::string(branch) + sql;
+}
 }
 std::vector<Source> Store::sources(Id task) {
     Query q(db,
-            "SELECT s.* FROM source s JOIN link l ON l.source=s.id WHERE l.task=? ORDER BY s.created",
+            inTree("SELECT DISTINCT s.* FROM source s JOIN link l ON l.source=s.id "
+                   "WHERE l.task IN tree ORDER BY s.created,s.id").c_str(),
             task);
     std::vector<Source> out;
     while (q.row())
@@ -188,14 +251,14 @@ void Store::seen(Id task) {
         now(), task);
 }
 void Store::restartAfterHover(Id at) {
-    run(db, "UPDATE task SET due=? WHERE done=0 AND later=0", at + 300);
+    run(db, "UPDATE task SET due=? WHERE parent=0 AND done=0 AND later=0", at + 300);
 }
 void Store::syncReminders(bool repeat, Id at) {
     // Re-arm older records and tasks reopened by undo, without changing existing deadlines.
     if (repeat)
-        run(db, "UPDATE task SET due=? WHERE done=0 AND later=0 AND due=0", at + 300);
+        run(db, "UPDATE task SET due=? WHERE parent=0 AND done=0 AND later=0 AND due=0", at + 300);
     else
-        run(db, "UPDATE task SET due=0 WHERE done=0 AND later=0 AND due<>0 AND seen<>0");
+        run(db, "UPDATE task SET due=0 WHERE parent=0 AND done=0 AND later=0 AND due<>0 AND seen<>0");
 }
 void Store::shown(const Ids &ids, Id next) {
     transaction([&] {
@@ -213,71 +276,170 @@ void Store::invalidate(Id task) {
     run(db, "UPDATE task SET rev=rev+1,unclear=0 WHERE id=?", task);
     run(db, "DELETE FROM job WHERE task=?", task);
 }
+// All nodes retain their ID and source links, including when they cross task boundaries.
+Id Store::append(Id parent, const Text &title, Id origin) {
+    run(db, "INSERT INTO task(parent,title,created,seen,due,pos) SELECT id,?,created,seen,due,"
+            "(SELECT coalesce(max(pos),0)+1 FROM task WHERE parent=?) FROM task WHERE id=?",
+        title, parent, parent);
+    require(sqlite3_changes(db) == 1);
+    Id id = sqlite3_last_insert_rowid(db);
+    run(db, "INSERT INTO link SELECT ?,source FROM link WHERE task=?", id, origin ? origin : parent);
+    return id;
+}
+void Store::syncBranch(Id parent, Id batch) {
+    while (parent) {
+        Query q(db, "SELECT parent,done FROM task WHERE id=?", parent);
+        require(q.row());
+        Query children(db, "SELECT count(*),min(done),max(done) FROM task WHERE parent=?", parent);
+        require(children.row());
+        if (children.n(0) && !children.n(1))
+            run(db, "UPDATE task SET done=0,batch=0,donePos=0 WHERE id=?", parent);
+        else if (batch && children.n(0) && !q.n(1))
+            run(db, "UPDATE task SET done=?,batch=?,due=0,later=0 WHERE id=?", children.n(2), batch, parent);
+        parent = q.n(0);
+    }
+}
 void Store::complete(Id task, bool done) {
-    transaction([&] {
-        invalidate(task);
-        Id t = done ? now() : 0;
-        // Only undo steps changed by the most recent whole-task completion.
-        if (done) {
-            run(db, "UPDATE step SET batch=0 WHERE task=?", task);
-            run(db, "UPDATE step SET done=?,batch=1 WHERE task=? AND done=0", t, task);
-        } else
-            run(db, "UPDATE step SET done=0,batch=0 WHERE task=? AND batch=1", task);
-        run(db, "UPDATE task SET done=?,later=0,due=0 WHERE id=?", t, task);
-    });
+    check(task, task, done);
 }
 void Store::check(Id task, Id step, bool done) {
     transaction([&] {
+        Query q(db, "SELECT parent,batch FROM task WHERE id=?", step);
+        require(q.row());
         invalidate(task);
-        run(db, "UPDATE step SET batch=0 WHERE task=?", task);
-        run(db, "UPDATE step SET done=?,batch=? WHERE task=? AND id=?", done ? now() : 0, done, task,
-            step);
-        require(sqlite3_changes(db) == 1);
-        run(db, R"(UPDATE task SET done=CASE WHEN EXISTS(SELECT 1 FROM step WHERE task=? AND done=0)
- THEN 0 ELSE ? END WHERE id=?)",
-            task, now(), task);
-        run(db, "UPDATE task SET due=0,later=0 WHERE id=? AND done<>0", task);
+        Id batch = 0;
+        if (done) {
+            // Every click needs its own undo group, including repeated clicks on the same parent.
+            // Positive values are reserved for groups imported from the legacy step table.
+            Query token(db, "SELECT min(0,coalesce(min(batch),0))-1 FROM task");
+            require(token.row());
+            batch = token.n(0);
+            run(db, inTree("UPDATE task SET done=?,batch=?,due=0,later=0 WHERE id IN tree AND done=0").c_str(),
+                step, now(), batch);
+        } else if (q.n(1)) {
+            run(db, inTree("UPDATE task SET done=0,batch=0,donePos=0 WHERE id IN tree AND batch=?").c_str(),
+                step, q.n(1));
+        } else {
+            // Completed one leaf at a time. Reopen the most recently completed leaf.
+            Query leaf(db, inTree("SELECT id FROM task t WHERE id IN tree AND NOT EXISTS "
+                                  "(SELECT 1 FROM task WHERE parent=t.id) ORDER BY done DESC,id DESC LIMIT 1").c_str(),
+                       step);
+            require(leaf.row());
+            run(db, "UPDATE task SET done=0,batch=0,donePos=0 WHERE id=?", leaf.n(0));
+            Query path(db, "SELECT parent FROM task WHERE id=?", leaf.n(0));
+            require(path.row());
+            syncBranch(path.n(0));
+        }
+        syncBranch(q.n(0), batch);
+        // One position per click, including ancestors completed by their last child.
+        // Keep the original manual order in pos for undo and ties within a batch.
+        if (done)
+            run(db, "UPDATE task SET donePos=(SELECT max(donePos)+1 FROM task) WHERE batch=?", batch);
     });
 }
 void Store::rename(Id task, const Text &title, Id step) {
     transaction([&] {
         invalidate(task);
-        if (step)
-            run(db, "UPDATE step SET title=? WHERE id=? AND task=?", title, step, task);
-        else
-            run(db, "UPDATE task SET title=? WHERE id=?", title, task);
+        run(db, "UPDATE task SET title=?,event='' WHERE id=?", title, step ? step : task);
     });
 }
-void Store::addStep(Id task, const Text &title) {
+Id Store::addStep(Id task, const Text &title, Id parent) {
+    Id id = 0;
     transaction([&] {
         invalidate(task);
-        run(db,
-            "INSERT INTO step(task,title,pos) SELECT ?,?,coalesce(max(pos),0)+1 FROM step WHERE task=?",
-            task, title, task);
-        run(db, "UPDATE task SET done=0 WHERE id=?", task);
-        run(db, "UPDATE step SET batch=0 WHERE task=?", task);
+        if (!parent)
+            parent = task;
+        id = append(parent, title);
+        syncBranch(parent);
     });
+    return id;
 }
-void Store::removeStep(Id task, Id step) {
+bool Store::move(Id from, Id target, Drop where) {
+    return moveMany({from}, target, where);
+}
+bool Store::moveMany(const Ids &ordered, Id target, Drop where) {
+    if (ordered.empty())
+        return false;
+    bool moved = false;
     transaction([&] {
-        invalidate(task);
-        run(db, "DELETE FROM step WHERE id=? AND task=?", step, task);
+        Query dst(db, "SELECT parent,done FROM task WHERE id=?", target);
+        if (!dst.row())
+            return;
+        Id parent = where == Drop::Inside ? target : dst.n(0);
+        Ids roots;
+        std::unordered_set<Id> carried, oldParents;
+        bool reorderOpen = false, reorderDone = false;
+        // Preflight the entire preorder selection before writing anything. Descendants
+        // of a selected branch retain their parents and never become siblings of it.
+        for (Id from : ordered) {
+            if (carried.count(from))
+                continue;
+            Query src(db, "SELECT parent,done FROM task WHERE id=?", from);
+            if (!src.row())
+                return;
+            Id old = src.n(0);
+            bool done = src.n(1) != 0;
+            if (!parent && !old && done != bool(dst.n(1)))
+                return;
+            if (old != parent) {
+                Query pending(db, "SELECT 1 FROM job WHERE task IN (?,?)", from, parent);
+                if (pending.row())
+                    return;
+                oldParents.insert(old);
+            }
+            Query subtree(db, inTree("SELECT id FROM tree").c_str(), from);
+            while (subtree.row()) {
+                if (subtree.n(0) == target)
+                    return;
+                carried.insert(subtree.n(0));
+            }
+            roots.push_back(from);
+            reorderOpen |= !done;
+            reorderDone |= done;
+        }
+        Ids siblings;
+        Query order(db, "SELECT id FROM task WHERE parent=? "
+                        "ORDER BY done<>0,donePos,coalesce(pos,id),id",
+                    parent);
+        while (order.row())
+            if (!carried.count(order.n(0)))
+                siblings.push_back(order.n(0));
+        auto at = siblings.end();
+        if (where != Drop::Inside) {
+            at = std::find(siblings.begin(), siblings.end(), target);
+            require(at != siblings.end());
+            if (where == Drop::After)
+                ++at;
+        }
+        siblings.insert(at, roots.begin(), roots.end());
+        for (Id from : roots)
+            run(db, "UPDATE task SET parent=? WHERE id=?", parent, from);
+        for (size_t i = 0; i < siblings.size(); ++i) {
+            if (reorderOpen)
+                run(db, "UPDATE task SET pos=? WHERE id=? AND done=0", i + 1, siblings[i]);
+            if (reorderDone)
+                run(db, "UPDATE task SET donePos=? WHERE id=? AND done<>0", i + 1, siblings[i]);
+        }
+        for (Id old : oldParents)
+            syncBranch(old);
+        if (!oldParents.empty())
+            syncBranch(parent);
+        moved = true;
     });
+    return moved;
 }
 void Store::moveStep(Id task, Id step, int delta) {
-    transaction([&] {
-        Query q(db, "SELECT id FROM step WHERE task=? ORDER BY pos", task);
-        Ids ids;
-        while (q.row())
-            ids.push_back(q.n(0));
-        auto i = std::find(ids.begin(), ids.end(), step) - ids.begin();
-        if (i + delta < 0 || i + delta >= Id(ids.size()) || i >= Id(ids.size()))
-            return;
-        invalidate(task);
-        std::swap(ids[i], ids[i + delta]);
-        for (size_t j = 0; j < ids.size(); ++j)
-            run(db, "UPDATE step SET pos=? WHERE id=?", j, ids[j]);
-    });
+    Id id = step ? step : task;
+    Ids ids;
+    Query q(db, "SELECT id FROM task WHERE parent=(SELECT parent FROM task WHERE id=?) "
+                "AND (done<>0)=(SELECT done<>0 FROM task WHERE id=?) "
+                "ORDER BY donePos,coalesce(pos,id),id", id, id);
+    while (q.row())
+        ids.push_back(q.n(0));
+    auto i = std::find(ids.begin(), ids.end(), id) - ids.begin();
+    if (i + delta < 0 || i + delta >= Id(ids.size()) || i >= Id(ids.size()))
+        return;
+    move(id, ids[i + delta], delta < 0 ? Drop::Before : Drop::After);
 }
 Id Store::copyTask(Id from, const Text &title, Id done) {
     run(db,
@@ -290,55 +452,59 @@ Id Store::copyTask(Id from, const Text &title, Id done) {
     return id;
 }
 void Store::split(Id task, Id step) {
-    transaction([&] {
-        invalidate(task);
-        Query q(db, "SELECT title,done FROM step WHERE task=? AND id=?", task, step);
-        require(q.row());
-        Id id = copyTask(task, q.str(0), q.n(1));
-        run(db, "UPDATE task SET later=0,due=0 WHERE id=? AND done<>0", id);
-        run(db, "DELETE FROM step WHERE id=?", step);
-    });
+    move(step, task, Drop::After);
 }
 void Store::merge(const Ids &ids) {
     if (ids.size() < 2)
         return;
     transaction([&] {
-        Id dest = ids.front(), pos = 0, due = 0, later = 0;
-        for (Id id : ids) {
+        Id dest = ids.front();
+        invalidate(dest);
+        for (auto id : ids) {
+            if (id == dest)
+                continue;
             invalidate(id);
-            Query t(db, "SELECT title,done,due,later FROM task WHERE id=?", id);
-            require(t.row());
-            if (t.n(2) && (!due || t.n(3) > later || (t.n(3) == later && t.n(2) < due))) {
-                due = t.n(2);
-                later = !!t.n(3);
-            }
-            Query s(db, "SELECT id FROM step WHERE task=? ORDER BY pos", id);
-            Ids children;
-            while (s.row())
-                children.push_back(s.n(0));
-            if (children.empty())
-                run(db, "INSERT INTO step(task,title,pos,done) VALUES(?,?,?,?)", dest, t.str(0), ++pos,
-                    t.n(1));
-            for (Id child : children)
-                run(db, "UPDATE step SET task=?,pos=?,batch=0 WHERE id=?", dest, ++pos, child);
-            if (id != dest) {
-                run(db, "INSERT OR IGNORE INTO link SELECT ?,source FROM link WHERE task=?", dest, id);
-                run(db, "DELETE FROM task WHERE id=?", id);
-            }
+            run(db, "UPDATE task SET parent=?,pos=(SELECT coalesce(max(pos),0)+1 FROM task WHERE parent=?) "
+                    "WHERE id=? AND parent=0", dest, dest, id);
+            require(sqlite3_changes(db) == 1);
         }
-        run(db, "UPDATE task SET done=0,due=?,later=? WHERE id=?", due, later, dest);
+        syncBranch(dest);
     });
 }
-void Store::erase(Id task) {
+void Store::eraseMany(const Ids &roots, size_t expected) {
     transaction([&] {
-        run(db, "DELETE FROM task WHERE id=?", task);
+        require(!roots.empty());
+        std::unordered_set<Id> parents, owners;
+        size_t deleted = 0;
+        for (Id id : roots) {
+            Query path(db, R"(WITH RECURSIVE path(id,parent) AS (
+                SELECT id,parent FROM task WHERE id=? UNION ALL
+                SELECT t.id,t.parent FROM task t JOIN path p ON t.id=p.parent)
+                SELECT parent,(SELECT id FROM path WHERE parent=0) FROM path WHERE id=?)", id, id);
+            require(path.row());
+            if (path.n(0)) {
+                parents.insert(path.n(0));
+                owners.insert(path.n(1));
+            }
+            run(db, inTree("DELETE FROM task WHERE id IN tree").c_str(), id);
+            deleted += sqlite3_changes(db);
+        }
+        // A changed subtree must not silently remove more than the user confirmed.
+        require(deleted == expected);
+        for (Id owner : owners)
+            invalidate(owner);
+        for (Id parent : parents)
+            syncBranch(parent);
         run(db, "DELETE FROM source WHERE file='' AND NOT EXISTS(SELECT 1 FROM link WHERE "
                 "source=source.id)");
     });
 }
 std::vector<Source> Store::expired(Id cutoff) {
-    Query q(db, R"(SELECT s.* FROM source s WHERE file<>'' AND NOT EXISTS
- (SELECT 1 FROM link l JOIN task t ON l.task=t.id WHERE l.source=s.id AND (t.done=0 OR t.done>?)))",
+    // A completed descendant may still supply the only screenshot for an open group.
+    Query q(db, R"(WITH RECURSIVE retained(id) AS (
+ SELECT id FROM task WHERE done=0 OR done>? UNION SELECT t.id FROM task t JOIN retained r ON t.parent=r.id)
+ SELECT s.* FROM source s WHERE file<>'' AND NOT EXISTS
+ (SELECT 1 FROM link l WHERE l.source=s.id AND l.task IN retained))",
             cutoff);
     std::vector<Source> out;
     while (q.row())
@@ -369,6 +535,123 @@ void Store::cancelJobs() {
 void Store::retry(Id task) {
     run(db, "UPDATE job SET after=0,tries=0 WHERE task=? AND after<0", task);
 }
+namespace {
+Text normalized(Text text) {
+    CharLowerBuffW(text.data(), DWORD(text.size()));
+    text.erase(std::remove_if(text.begin(), text.end(), [](wchar_t c) {
+        return iswspace(c) || c == L'　';
+    }), text.end());
+    return text;
+}
+
+// Accept review batches only when the complete subject agrees. Strip a quantity
+// attached to a change list, never arbitrary digits (versions, dates, ticket IDs).
+Text reviewTarget(std::wstring_view text, bool requireAction) {
+    // Keep spaces until the count is removed: "v2 3项" must not become "v23项".
+    auto trim = [&] {
+        while (!text.empty() && (iswspace(text.front()) || text.front() == L'　'))
+            text.remove_prefix(1);
+        while (!text.empty() && (iswspace(text.back()) || text.back() == L'　'))
+            text.remove_suffix(1);
+    };
+    trim();
+    auto remove = [&](std::wstring_view word, bool prefix = false) {
+        if (text.size() < word.size() ||
+            text.substr(prefix ? 0 : text.size() - word.size(), word.size()) != word)
+            return false;
+        if (prefix)
+            text.remove_prefix(word.size());
+        else
+            text.remove_suffix(word.size());
+        trim();
+        return true;
+    };
+    bool review = false;
+    for (auto action : {L"回归测试", L"测试", L"检查", L"验证", L"验收", L"复测"}) {
+        if (remove(action, true) || remove(action)) {
+            review = true;
+            break;
+        }
+    }
+    if (requireAction && !review)
+        return {};
+    for (auto scope : {L"改动功能", L"功能改动", L"功能变更", L"新增功能", L"新功能",
+                       L"改动", L"变更", L"更新", L"功能"}) {
+        if (!remove(scope))
+            continue;
+        if (remove(L"项") || remove(L"处") || remove(L"个")) {
+            auto end = text.find_last_not_of(L"0123456789０１２３４５６７８９一二三四五六七八九十百零两几");
+            if (end == text.npos || end + 1 == text.size() ||
+                text[end] == L'.' || text[end] == L'-' || text[end] == L'#' ||
+                text[end] == L'v' || text[end] == L'V')
+                return {};
+            text = text.substr(0, end + 1);
+            trim();
+        }
+        remove(L"的");
+        break;
+    }
+    if (!remove(L"最新版本", true))
+        remove(L"新版", true);
+    auto target = normalized(Text(text));
+    if (target.size() >= 4 && target.compare(target.size() - 4, 4, L".exe") == 0)
+        target.resize(target.size() - 4);
+    // A generic instruction like “检查这几项功能” is not an identity.
+    if (target.size() < 3 || target.find_first_of(L"abcdefghijklmnopqrstuvwxyz") == Text::npos)
+        return {};
+    return target;
+}
+}
+Id Store::related(const Job &j, const Plan &plan) {
+    // Only compare local, active screenshots from the same app in the preceding day.
+    // Exclude siblings created by the same response and ambiguous matches.
+    Query q(db, R"(SELECT DISTINCT t.id,t.title,t.event FROM task t
+ JOIN link l ON l.task=t.id JOIN source s ON s.id=l.source
+ JOIN task current ON current.id=?
+ WHERE t.parent=0 AND t.done=0 AND t.unclear=0 AND t.id<>current.id
+ AND s.app=? AND s.file<>'' AND s.created BETWEEN current.created-86400 AND current.created
+ AND NOT EXISTS(SELECT 1 FROM job WHERE task=t.id)
+ AND NOT EXISTS(SELECT 1 FROM link a JOIN link b ON a.source=b.source
+                WHERE a.task=t.id AND b.task=current.id))", j.task, j.app);
+    Id match = 0;
+    auto event = normalized(plan.event), title = normalized(plan.title);
+    auto target = reviewTarget(plan.title, true);
+    while (q.row()) {
+        auto oldTitle = normalized(q.str(1));
+        auto previous = normalized(q.str(2));
+        bool conflict = !event.empty() && !previous.empty() && previous != event;
+        bool same = !conflict && ((event.size() >= 5 && previous == event) ||
+                                  (title.size() >= 6 && oldTitle == title));
+        if (!same && !target.empty() && reviewTarget(q.str(1), true) == target) {
+            // Nonempty identifiers must independently describe this same test subject.
+            same = (event.empty() || reviewTarget(plan.event, false) == target) &&
+                   (previous.empty() || reviewTarget(q.str(2), false) == target);
+        }
+        if (!same)
+            continue;
+        if (match && match != q.n(0))
+            return 0;
+        match = q.n(0);
+    }
+    return match;
+}
+void Store::addPlans(Id parent, const std::vector<Plan> &plans, Id origin) {
+    std::unordered_map<Text, Id> existing;
+    Query q(db, "SELECT title,id FROM task WHERE parent=? ORDER BY pos", parent);
+    while (q.row())
+        existing.emplace(normalized(q.str(0)), q.n(1));
+    for (auto &plan : plans) {
+        auto &id = existing[normalized(plan.title)];
+        if (!id)
+            id = append(parent, plan.title, origin);
+        else
+            run(db, "INSERT OR IGNORE INTO link SELECT ?,source FROM link WHERE task=?", id, origin);
+        if (!plan.steps.empty()) {
+            addPlans(id, plan.steps, origin);
+            syncBranch(id);
+        }
+    }
+}
 void Store::resolve(const Job &j, const std::vector<Plan> &plans) {
     transaction([&] {
         run(db, "DELETE FROM job WHERE task=? AND rev=? AND rev=(SELECT rev FROM task WHERE id=?)",
@@ -380,18 +663,30 @@ void Store::resolve(const Job &j, const std::vector<Plan> &plans) {
                 j.note.empty() ? Text(L"查看这条消息") : j.note, j.task);
             return;
         }
-        bool first = true;
+        bool used = false;
         for (auto &plan : plans) {
-            Id id = first ? j.task : copyTask(j.task, plan.title, 0);
-            if (first)
-                run(db, "UPDATE task SET title=? WHERE id=?", plan.title, id);
-            first = false;
-            if (plan.steps.size() > 1) {
-                Id pos = 0;
-                for (auto &title : plan.steps)
-                    run(db, "INSERT INTO step(task,title,pos) VALUES(?,?,?)", id, title, ++pos);
+            Id id = related(j, plan);
+            if (id) {
+                run(db, "INSERT OR IGNORE INTO link SELECT ?,source FROM link WHERE task=?", id, j.task);
+                Query prev(db, "SELECT title FROM task WHERE id=?", id);
+                require(prev.row());
+                // Preserve a distinct follow-up action even if it has no separate steps.
+                if (plan.steps.empty() && normalized(prev.str(0)) != normalized(plan.title))
+                    addPlans(id, {plan}, j.task);
+                run(db, "UPDATE task SET seen=0,due=CASE WHEN later THEN due ELSE ? END,"
+                        "event=CASE WHEN event='' THEN ? ELSE event END WHERE id=?",
+                    now() + 300, plan.event, id);
+            } else {
+                id = used ? copyTask(j.task, plan.title, 0) : j.task;
+                used = true;
+                run(db, "UPDATE task SET title=?,event=? WHERE id=?", plan.title, plan.event, id);
             }
+            addPlans(id, plan.steps, j.task);
         }
+        // The untouched temporary job row is redundant once every source is linked to its match.
+        if (!used)
+            run(db, "DELETE FROM task WHERE id=? AND rev=? AND NOT EXISTS "
+                    "(SELECT 1 FROM task WHERE parent=?)", j.task, j.rev, j.task);
     });
 }
 void Store::fail(const Job &j, bool temporary) {
