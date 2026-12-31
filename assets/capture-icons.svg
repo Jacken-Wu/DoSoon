@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="96" height="96">
+  <title>DoSoon · 截图画笔</title>
+  <path id="pencil" fill="none" stroke="#151515" stroke-width="2" stroke-linecap="round"
+        stroke-linejoin="round"
+        d="M3 21 4.5 15.5 16.5 3.5C17.4 2.6 18.6 2.6 19.5 3.5L20.5 4.5C21.4 5.4 21.4 6.6 20.5 7.5L8.5 19.5ZM14 6l4 4"/>
+</svg>

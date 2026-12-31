@@ -1,4 +1,5 @@
 #include "app.h"
+#include "panel_icons.h"
 
 namespace {
 struct Target {
@@ -52,9 +53,9 @@ void refreshEditor(HWND w, PositionEditor &editor) {
     editor.syncing = false;
     Text status = L"显示器 " + number(p.monitor) + L"   ·   " + target(p.anchor).label;
     if (editor.page == 2)
-        status += L"触发     双屏接缝不触发";
+        status += L"触发   ·   双屏接缝不触发";
     else
-        status += L"     提醒卡与「已记下」共用";
+        status += L"   ·   提醒卡和「记下了」共用";
     SetDlgItemTextW(w, 65, status.c_str());
     redraw(GetDlgItem(w, 64));
 }
@@ -64,17 +65,19 @@ void switchPage(HWND w, PositionEditor &editor, int page) {
     editor.syncing = true;
     for (auto child = GetWindow(w, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         int id = GetDlgCtrlID(child);
-        if (id == IDOK || id == IDCANCEL || (id >= 60 && id <= 62))
+        if (id == IDOK || id == IDCANCEL || id == IDC_BRAND || (id >= 60 && id <= 62))
             continue;
         bool placement = id >= 63 && id <= 80;
         ShowWindow(child, (placement == (page != 0)) ? SW_SHOWNA : SW_HIDE);
     }
     editor.syncing = false;
     if (page) {
-        SetDlgItemTextW(w, 63, page == 2 ? L"点击左右虚线框，选择侧栏的屏幕与触发边缘。"
-                                         : L"点击虚线框选择提示窗位置，绿色区域预览实际偏移。");
+        SetDlgItemTextW(w, 63,
+                        page == 2 ? L"点击左右虚线框，选择侧栏的屏幕与触发边缘。"
+                                  : L"点击虚线框选择位置，黑色区域显示偏移后的提示窗。");
         refreshEditor(w, editor);
     }
+    InvalidateRect(w, nullptr, TRUE);
 }
 struct Choice {
     int monitor;
@@ -159,18 +162,22 @@ void paintView(HWND view, HDC dc, PositionEditor &editor) {
     auto &p = editor.current();
     using namespace Gdiplus;
     Graphics g(dc);
-    g.Clear(Color(244, 248, 247));
     g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    SolidBrush white(Color(255, 255, 255)), background(Color(246, 246, 246));
+    g.FillRectangle(&white, 0, 0, int(client.right), int(client.bottom));
+    GraphicsPath canvas;
+    panelart::roundedRect(canvas, 0, 0, REAL(client.right), REAL(client.bottom), REAL(unit));
+    g.FillPath(&background, &canvas);
     StringFormat format;
     format.SetAlignment(StringAlignmentCenter);
     format.SetLineAlignment(StringAlignmentCenter);
-    FontFamily family(L"Microsoft YaHei UI");
-    Font large(&family, REAL(unit * 2), FontStyleBold, UnitPixel);
+    FontFamily family(L"Segoe UI");
+    Font large(&family, REAL(unit * 2.25f), FontStyleBold, UnitPixel);
     Font normal(&family, REAL(unit), FontStyleRegular, UnitPixel);
-    SolidBrush ink(Color(41, 75, 73)), green(Color(0, 112, 93));
-    SolidBrush active(Color(218, 241, 233)), inactive(Color(227, 234, 236));
-    SolidBrush preview(Color(145, 0, 135, 109));
-    Pen outline(Color(0, 112, 93), REAL(unit) / 6), dash(Color(76, 111, 117), REAL(unit) / 8);
+    SolidBrush ink(Color(24, 24, 24)), muted(Color(101, 101, 101));
+    Pen outline(Color(24, 24, 24), REAL(unit) / 7), idle(Color(194, 194, 194), REAL(unit) / 9);
+    Pen dash(Color(155, 155, 155), std::max(1.f, unit / 11.f));
     dash.SetDashStyle(DashStyleDash);
     for (auto &d : layout(view, sidebar)) {
         auto &s = screens[d.index];
@@ -178,51 +185,92 @@ void paintView(HWND view, HDC dc, PositionEditor &editor) {
         int x = r.left, y = r.top, w = r.right - x, h = r.bottom - y;
         int mw = m.right - m.left, mh = m.bottom - m.top;
         bool isCurrent = p.monitor == d.index;
-        g.FillRectangle(isCurrent ? &active : &inactive, x, y, w, h);
+        GraphicsPath monitor;
+        panelart::roundedRect(monitor, REAL(x), REAL(y), REAL(w), REAL(h), unit * .6f);
+        g.FillPath(&white, &monitor);
+        g.DrawPath(isCurrent ? &outline : &idle, &monitor);
+        for (auto &c : d.choices) {
+            if (isCurrent && c.anchor == p.anchor)
+                continue;
+            auto a = c.box;
+            GraphicsPath candidate;
+            panelart::roundedRect(candidate, REAL(a.left), REAL(a.top), REAL(a.right - a.left),
+                                  REAL(a.bottom - a.top), unit / 4.f);
+            g.DrawPath(&dash, &candidate);
+        }
         if (isCurrent) {
             UINT dpi = 96, dy = 96;
             GetDpiForMonitor(MonitorFromRect(&m, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dpi, &dy);
             auto b = windowBounds(s.rcWork, sidebar ? 408 : 360, sidebar ? 760 : 220, dpi, p, sidebar);
             Rect bounds(x + MulDiv(b.left - m.left, w, mw), y + MulDiv(b.top - m.top, h, mh),
                         MulDiv(b.right - b.left, w, mw), MulDiv(b.bottom - b.top, h, mh));
-            g.FillRectangle(&preview, bounds);
-            g.DrawRectangle(&outline, bounds);
-        }
-        for (auto &c : d.choices) {
-            if (isCurrent && c.anchor == p.anchor)
-                continue;
-            auto a = c.box;
-            g.DrawRectangle(&dash, int(a.left), int(a.top), int(a.right - a.left), int(a.bottom - a.top));
+            GraphicsPath position;
+            panelart::roundedRect(position, REAL(bounds.X), REAL(bounds.Y), REAL(bounds.Width),
+                                  REAL(bounds.Height), unit / 4.f);
+            g.FillPath(&ink, &position);
+            if (bounds.Width > unit && bounds.Height > unit) {
+                float left = bounds.X + unit * .45f, top = bounds.Y + unit * .5f;
+                float span = bounds.Width - unit * .9f;
+                g.FillRectangle(&white, left, top, span * .55f, unit * .16f);
+                g.FillRectangle(&white, left, top + unit * .36f, span, unit * .09f);
+            }
         }
         g.DrawString(number(d.index).c_str(), -1, h > 6 * unit ? &large : &normal,
-                     PointF(x + w / 2.f, y + h / 2.f), &format, isCurrent ? &green : &ink);
+                     PointF(x + w / 2.f, y + h / 2.f), &format, isCurrent ? &ink : &muted);
         auto text = num(mw) + L" × " + num(mh);
-        g.DrawString(text.c_str(), -1, &normal, PointF(x + w / 2.f, REAL(y + h + unit)), &format, &ink);
+        g.DrawString(text.c_str(), -1, &normal, PointF(x + w / 2.f, y + h + unit * 1.35f), &format,
+                     &muted);
     }
     if (GetFocus() == view)
-        g.DrawRectangle(&outline, 1, 1, int(client.right - 2), int(client.bottom - 2));
+        g.DrawPath(&idle, &canvas);
+}
+void paintSlider(HWND w, HDC dc) {
+    RECT client{}, thumb{};
+    GetClientRect(w, &client);
+    SendMessageW(w, TBM_GETTHUMBRECT, 0, LPARAM(&thumb));
+    UINT dpi = GetDpiForWindow(w);
+    int x = (thumb.left + thumb.right) / 2, y = (thumb.top + thumb.bottom) / 2;
+    int radius = scale(6, dpi), pad = std::max(radius, int(thumb.right - thumb.left) / 2);
+    int weight = scale(3, dpi);
+    FillRect(dc, &client, HBRUSH(GetStockObject(WHITE_BRUSH)));
+    panelart::fillRound(dc, pad, y - weight / 2, client.right - 2 * pad, weight, weight,
+                        RGB(225, 225, 225));
+    if (x > pad)
+        panelart::fillRound(dc, pad, y - weight / 2, x - pad, weight, weight, RGB(30, 30, 30));
+    if (GetFocus() == w) {
+        int outer = radius + scale(3, dpi);
+        panelart::fillRound(dc, x - outer, y - outer, 2 * outer, 2 * outer, outer, RGB(218, 218, 218));
+    }
+    panelart::fillRound(dc, x - radius, y - radius, 2 * radius, 2 * radius, radius, RGB(24, 24, 24));
+}
+// Retain the native trackbar's keyboard, mouse and accessibility behavior.
+LRESULT CALLBACK sliderProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND)
+        return 1;
+    if ((msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE) && GetCapture() != w && !(wp & MK_LBUTTON))
+        return 0;
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_PRINT) {
+        // The native trackbar often invalidates only the old and new thumb
+        // bounds. Our filled rail and focus ring extend beyond those bounds.
+        // Expand the update region before BeginPaint clips the final blit.
+        if (msg == WM_PAINT)
+            redraw(w);
+        panelart::paintClient(w, msg, wp, [&](HDC dc) { paintSlider(w, dc); });
+        return 0;
+    }
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+        redraw(w);
+    return DefSubclassProc(w, msg, wp, lp);
 }
 LRESULT CALLBACK previewProc(HWND view, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto &editor = *reinterpret_cast<PositionEditor *>(data);
     switch (msg) {
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        auto dc = BeginPaint(view, &ps);
-        RECT r{};
-        GetClientRect(view, &r);
-        auto mem = CreateCompatibleDC(dc);
-        auto image = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        auto old = SelectObject(mem, image);
-        paintView(view, mem, editor);
-        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(image);
-        DeleteDC(mem);
-        EndPaint(view, &ps);
-        return 0;
-    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+    case WM_PRINT:
     case WM_PRINTCLIENT:
-        paintView(view, (HDC)wp, editor);
+        panelart::paintClient(view, msg, wp, [&](HDC dc) { paintView(view, dc, editor); });
         return 0;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
@@ -268,7 +316,20 @@ void PositionEditor::init(HWND w) {
     sidebarDevice = screens[sidebar.monitor].szDevice;
     SetWindowSubclass(GetDlgItem(w, 64), previewProc, 1, reinterpret_cast<DWORD_PTR>(this));
     for (int i = 0; i < 4; ++i) {
-        SendDlgItemMessage(w, 71 + i, TBM_SETRANGE, FALSE, MAKELPARAM(0, maxMargin));
+        HWND slider = GetDlgItem(w, 71 + i);
+        SendMessageW(slider, TBM_SETRANGE, FALSE, MAKELPARAM(0, maxMargin));
+        // Windows places the thumb near the top even in a tall row. Center the
+        // actual control in that row so the pointer and the painted knob agree.
+        SendMessageW(slider, TBM_SETTHUMBLENGTH, scale(22, GetDpiForWindow(w)), 0);
+        RECT r{}, thumb{};
+        GetWindowRect(slider, &r);
+        MapWindowPoints(nullptr, w, reinterpret_cast<POINT *>(&r), 2);
+        SendMessageW(slider, TBM_GETTHUMBRECT, 0, LPARAM(&thumb));
+        int h = thumb.top + thumb.bottom;
+        if (h > 0 && h < r.bottom - r.top)
+            SetWindowPos(slider, nullptr, r.left, (r.bottom + r.top - h) / 2, r.right - r.left, h,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowSubclass(slider, sliderProc, 1, 0);
         SendDlgItemMessage(w, 75 + i, EM_SETLIMITTEXT, 3, 0);
     }
     switchPage(w, *this, 0);
@@ -292,8 +353,15 @@ bool PositionEditor::handle(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         int i = GetDlgCtrlID((HWND)lp) - 71;
         if (i < 0 || i > 3)
             return false;
-        current().margins[i] = int(SendMessage((HWND)lp, TBM_GETPOS, 0, 0));
-        refreshEditor(w, *this);
+        auto &margin = current().margins[i];
+        int value = int(SendMessage((HWND)lp, TBM_GETPOS, 0, 0));
+        if (value != margin) {
+            margin = value;
+            syncing = true;
+            SetDlgItemInt(w, 75 + i, value, FALSE);
+            syncing = false;
+            redraw(GetDlgItem(w, 64));
+        }
         return true;
     }
     if (msg != WM_COMMAND)
@@ -327,6 +395,15 @@ bool PositionEditor::handle(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 // Exercise the same click targets that were drawn, independent of the dialog DPI.
 bool verifyTargets(HWND view, PositionEditor &editor) {
     bool sidebar = editor.page == 2;
+    // The painted knobs must remain inside the system trackbars' drag targets.
+    for (int id = 71; id <= 74; ++id) {
+        HWND slider = GetDlgItem(GetParent(view), id);
+        RECT thumb{}, client{};
+        GetClientRect(slider, &client);
+        SendMessageW(slider, TBM_GETTHUMBRECT, 0, LPARAM(&thumb));
+        if (!PtInRect(&thumb, {(thumb.left + thumb.right) / 2, client.bottom / 2}))
+            return false;
+    }
     auto items = layout(view, sidebar);
     for (auto &display : items) {
         if (display.choices.size() != (sidebar ? 2u : 8u))

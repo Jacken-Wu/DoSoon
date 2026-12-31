@@ -1,5 +1,8 @@
 #include "app.h"
+#include "panel_icons.h"
+#include "panel_tips.h"
 namespace {
+PanelTips toolTips;
 struct Surface {
     HDC dc = nullptr;
     HBITMAP bitmap = nullptr;
@@ -68,25 +71,42 @@ struct Editor {
     int px(int size) const { return scale(size, dpi); }
     bool ready() const { return !IsRectEmpty(&crop) && drag == Drag::Idle; }
     void layout() {
-        int gap = px(10), h = px(44);
+        int gap = px(10), h = px(52);
         int width = std::min(px(438), std::max(1, int(bounds.right) - 2 * gap));
         int left = std::clamp(int(crop.right) - width, 0, int(bounds.right) - width);
         int top = crop.bottom + gap;
         if (top + h > bounds.bottom)
             top = crop.top >= h + gap ? crop.top - gap - h : std::max(0, int(crop.bottom) - gap - h);
         bar = {left, top, left + width, top + h};
-        field = {bar.left + px(52), top + px(11), bar.right - px(92), top + px(33)};
+        field = {bar.left + px(62), top + px(15), bar.right - px(106), top + px(37)};
+    }
+    RECT button(Tool tool) const {
+        int left =
+            tool == Tool::Pen ? bar.left + px(8) : bar.right - px(tool == Tool::Confirm ? 44 : 88);
+        return {left, bar.top + px(8), left + px(36), bar.top + px(44)};
     }
     Tool toolAt(POINT p) const {
         if (!ready() || !PtInRect(&bar, p))
             return Tool::None;
-        if (p.x < bar.left + px(44))
-            return Tool::Pen;
-        if (p.x >= bar.right - px(44))
-            return Tool::Confirm;
-        if (p.x >= bar.right - px(88))
-            return Tool::Cancel;
+        for (auto tool : {Tool::Pen, Tool::Cancel, Tool::Confirm}) {
+            auto rect = button(tool);
+            if (PtInRect(&rect, p))
+                return tool;
+        }
         return Tool::Bar;
+    }
+    void setHover(HWND w, Tool tool) {
+        if (tool == Tool::Bar)
+            tool = Tool::None;
+        if (tool == hover)
+            return;
+        for (auto changed : {hover, tool}) {
+            if (changed != Tool::None) {
+                auto rect = button(changed);
+                InvalidateRect(w, &rect, FALSE);
+            }
+        }
+        hover = tool;
     }
     int edgeAt(POINT p) const {
         if (IsRectEmpty(&crop))
@@ -190,6 +210,7 @@ struct Editor {
 Surface shaded;
 
 void cancel() {
+    toolTips.hide();
     capturing = false;
     if (GetCapture() == overlay)
         ReleaseCapture();
@@ -208,7 +229,7 @@ bool shadeScreen() {
     if (!shaded.copy(frozen.dc, 0, 0, r.right, r.bottom, SRCCOPY))
         return false;
     Gdiplus::Graphics g(shaded.dc);
-    Gdiplus::SolidBrush veil(Gdiplus::Color(115, 8, 14, 20));
+    Gdiplus::SolidBrush veil(Gdiplus::Color(112, 0, 0, 0));
     return g.FillRectangle(&veil, 0, 0, int(r.right), int(r.bottom)) == Gdiplus::Ok;
 }
 
@@ -242,56 +263,80 @@ void drawInk(HDC dc, int originX, int originY) {
 
 void rounded(Gdiplus::Graphics &g, Gdiplus::Color color, int x, int y, int w, int h, int radius) {
     Gdiplus::GraphicsPath path;
-    int d = radius * 2;
-    path.AddArc(x, y, d, d, 180, 90);
-    path.AddArc(x + w - d, y, d, d, 270, 90);
-    path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-    path.AddArc(x, y + h - d, d, d, 90, 90);
-    path.CloseFigure();
+    panelart::roundedRect(path, float(x), float(y), float(w), float(h), float(radius));
     Gdiplus::SolidBrush brush(color);
     g.FillPath(&brush, &path);
+}
+// Pencil path from assets/capture-icons.svg on the same 24-unit grid as the sidebar.
+void pencil(Gdiplus::Graphics &g, Gdiplus::Color color) {
+    using namespace Gdiplus;
+    Pen pen(color, 2.f);
+    pen.SetLineJoin(LineJoinRound);
+    pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+    GraphicsPath path;
+    path.AddLine(3.f, 21.f, 4.5f, 15.5f);
+    path.AddLine(4.5f, 15.5f, 16.5f, 3.5f);
+    path.AddBezier(16.5f, 3.5f, 17.4f, 2.6f, 18.6f, 2.6f, 19.5f, 3.5f);
+    path.AddLine(19.5f, 3.5f, 20.5f, 4.5f);
+    path.AddBezier(20.5f, 4.5f, 21.4f, 5.4f, 21.4f, 6.6f, 20.5f, 7.5f);
+    path.AddLine(20.5f, 7.5f, 8.5f, 19.5f);
+    path.CloseFigure();
+    g.DrawPath(&pen, &path);
+    g.DrawLine(&pen, 14, 6, 18, 10);
 }
 void drawTools(Gdiplus::Graphics &g) {
     using namespace Gdiplus;
     const RECT &bar = editor.bar;
     auto px = [](int n) { return editor.px(n); };
     int x = bar.left, y = bar.top, w = bar.right - x, h = bar.bottom - y;
-    rounded(g, Color(42, 0, 0, 0), x - 1, y + px(2), w + 2, h + 1, px(11));
-    rounded(g, Color(255, 255, 255), x, y, w, h, px(10));
-    Pen separator(Color(220, 226, 229));
-    for (int line : {x + px(44), x + w - px(88)})
-        g.DrawLine(&separator, line, y + px(10), line, y + h - px(10));
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    rounded(g, Color(35, 0, 0, 0), x - 1, y + px(2), w + 2, h + 1, px(14));
+    rounded(g, Color(255, 255, 255), x, y, w, h, px(14));
+    GraphicsPath field;
+    panelart::roundedRect(field, REAL(x + px(52)), REAL(y + px(8)), REAL(w - px(148)), REAL(px(36)),
+                          REAL(px(9)));
+    Pen outline(Color(214, 214, 214), REAL(px(1)));
+    g.DrawPath(&outline, &field);
     for (Tool tool : {Tool::Pen, Tool::Cancel, Tool::Confirm}) {
-        int cx = tool == Tool::Pen ? x + px(22) : x + w - px(tool == Tool::Cancel ? 66 : 22);
-        int cy = y + h / 2;
-        bool active = tool == Tool::Pen && editor.pen;
-        if (editor.hover == tool || active)
-            rounded(g, active ? Color(255, 230, 230) : Color(236, 242, 245),
-                    cx - px(17), cy - px(17), px(34), px(34), px(7));
-        Pen stroke(tool == Tool::Confirm ? Color(0, 164, 111)
-                   : tool == Tool::Cancel || active ? Color(229, 56, 62) : Color(35, 49, 59),
-                   REAL(px(2)));
-        stroke.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-        auto line = [&](int a, int b, int c, int d) {
-            g.DrawLine(&stroke, cx + px(a), cy + px(b), cx + px(c), cy + px(d));
-        };
-        if (tool == Tool::Pen) {
-            line(-9, 8, -7, 2);
-            line(-7, 2, 5, -10);
-            line(5, -10, 9, -6);
-            line(9, -6, -3, 6);
-            line(-3, 6, -9, 8);
-            line(2, -7, 6, -3);
-            stroke.SetColor(Color(229, 56, 62));
-            line(-9, 11, 9, 11);
-        } else if (tool == Tool::Cancel) {
-            line(-7, -7, 7, 7);
-            line(7, -7, -7, 7);
-        } else {
-            line(-9, 0, -3, 6);
-            line(-3, 6, 10, -7);
-        }
+        auto b = editor.button(tool);
+        bool hot = editor.hover == tool;
+        bool dark = tool == Tool::Confirm || (tool == Tool::Pen && editor.pen);
+        BYTE bg = dark ? (hot ? 54 : 21) : (hot ? 221 : 241);
+        rounded(g, Color(bg, bg, bg), b.left, b.top, b.right - b.left, b.bottom - b.top, px(9));
+        auto state = g.Save();
+        REAL size = REAL(px(tool == Tool::Cancel ? 19 : 21));
+        g.TranslateTransform((b.left + b.right - size) / 2, (b.top + b.bottom - size) / 2);
+        g.ScaleTransform(size / 24, size / 24);
+        auto fg = dark ? Color(255, 255, 255) : Color(31, 31, 31);
+        if (tool == Tool::Pen)
+            pencil(g, fg);
+        else
+            panelart::glyph(g, tool == Tool::Confirm ? panelart::Icon::Check : panelart::Icon::Cancel,
+                            fg);
+        g.Restore(state);
     }
+}
+// A button hover only changes the opaque interior of the toolbar. Composite the
+// small patch once so the frozen desktop never flashes through between paint calls.
+bool paintToolPatch(HDC dc, const RECT &dirty) {
+    if (!editor.ready() || IsRectEmpty(&dirty))
+        return false;
+    auto interior = editor.bar;
+    InflateRect(&interior, -editor.px(8), -editor.px(8));
+    RECT overlap{};
+    if (!IntersectRect(&overlap, &interior, &dirty) || !EqualRect(&overlap, &dirty))
+        return false;
+    int width = dirty.right - dirty.left, height = dirty.bottom - dirty.top;
+    Surface patch;
+    if (!patch.allocate(dc, width, height))
+        return false;
+    {
+        Gdiplus::Graphics g(patch.dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.TranslateTransform(float(-dirty.left), float(-dirty.top));
+        drawTools(g);
+    }
+    return BitBlt(dc, dirty.left, dirty.top, width, height, patch.dc, 0, 0, SRCCOPY) != FALSE;
 }
 void paintEditor(HDC dc) {
     using namespace Gdiplus;
@@ -315,7 +360,8 @@ void paintEditor(HDC dc) {
         {
             Graphics g(dc);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
-            rounded(g, Color(222, 25, 36, 43), margin, margin, size.cx + e.px(28), size.cy + e.px(18), e.px(8));
+            rounded(g, Color(238, 21, 21, 21), margin, margin, size.cx + e.px(28), size.cy + e.px(18),
+                    e.px(10));
         }
         SetTextColor(dc, RGB(255, 255, 255));
         SetBkMode(dc, TRANSPARENT);
@@ -326,8 +372,10 @@ void paintEditor(HDC dc) {
     BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, frozen.dc, r.left, r.top, SRCCOPY);
     drawInk(dc, 0, 0);
     Graphics g(dc);
-    Color blue(17, 157, 255);
-    Pen border(blue, REAL(e.px(1)));
+    // Paired lines keep the selection visible against dark and light screens.
+    Pen edge(Color(255, 255, 255), REAL(e.px(3)));
+    Pen border(Color(21, 21, 21), REAL(e.px(1)));
+    g.DrawRectangle(&edge, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top));
     g.DrawRectangle(&border, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top));
     if (e.drag == Drag::Select)
         return;
@@ -420,7 +468,7 @@ bool prepareEditor(UINT dpi, int width, int height) {
     if (!shadeScreen())
         return false;
     editor.font = CreateFontW(-editor.px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+                              0, 0, ANTIALIASED_QUALITY, 0, L"Microsoft YaHei UI");
     editor.note = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
                                   0, 0, 0, 0, overlay, nullptr, instance, nullptr);
     if (!editor.note || !editor.font || !SetWindowSubclass(editor.note, noteProc, 1, 0))
@@ -466,7 +514,7 @@ void saveResult(LPARAM lp) {
         Modal guard;
         if (MessageBoxW(nullptr,
                         L"截图未保存。临时选区仍在内存中，请检查磁盘后重试。取消将丢弃本次选区。",
-                        L"待会儿 · 保存失败", MB_RETRYCANCEL | MB_TOPMOST | MB_ICONERROR) != IDRETRY) {
+                        L"DoSoon · 保存失败", MB_RETRYCANCEL | MB_TOPMOST | MB_ICONERROR) != IDRETRY) {
             if (p->encoded)
                 DeleteFileW(p->src.file.c_str());
             --count;
@@ -550,7 +598,7 @@ LRESULT overlayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_CTLCOLOREDIT:
         SetBkColor((HDC)wp, RGB(255, 255, 255));
-        SetTextColor((HDC)wp, RGB(28, 42, 51));
+        SetTextColor((HDC)wp, RGB(21, 21, 21));
         return (LRESULT)GetStockObject(WHITE_BRUSH);
     case WM_KEYDOWN:
         if (!capturing)
@@ -579,6 +627,7 @@ LRESULT overlayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
         if (!capturing)
             return 0;
+        toolTips.hide();
         e.pressed = e.toolAt(pt);
         SetCapture(w);
         if (e.pressed == Tool::None) {
@@ -593,10 +642,25 @@ LRESULT overlayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (e.drag != Drag::Idle) {
             e.update(pt);
             redraw(w);
-        } else if (e.hover != e.toolAt(pt)) {
-            e.hover = e.toolAt(pt);
-            InvalidateRect(w, &e.bar, FALSE);
+        } else {
+            auto tool = e.toolAt(pt);
+            e.setHover(w, tool);
+            if (tool == Tool::None || tool == Tool::Bar || GetCapture() == w) {
+                toolTips.hide();
+                return 0;
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, w, 0};
+            TrackMouseEvent(&track);
+            auto tip = tool == Tool::Confirm  ? L"确认截图"
+                       : tool == Tool::Cancel ? L"取消截图"
+                       : e.pen                ? L"关闭画笔"
+                                              : L"画笔";
+            toolTips.move(w, pt, tip, e.button(tool));
         }
+        return 0;
+    case WM_MOUSELEAVE:
+        toolTips.hide();
+        e.setHover(w, Tool::None);
         return 0;
     case WM_LBUTTONUP: {
         if (!capturing || GetCapture() != w)
@@ -623,7 +687,10 @@ LRESULT overlayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (pressed == Tool::Pen) {
                 e.pen = !e.pen;
                 SetFocus(e.pen ? w : e.note);
+                auto rect = e.button(Tool::Pen);
+                InvalidateRect(w, &rect, FALSE);
             }
+            return 0;
         }
         redraw(w);
         return 0;
@@ -636,10 +703,12 @@ LRESULT overlayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         e.pressed = Tool::None;
         return 0;
+    case WM_ERASEBKGND:
+        return TRUE;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         auto dc = BeginPaint(w, &ps);
-        if (capturing && frozen.dc && shaded.dc)
+        if (capturing && frozen.dc && shaded.dc && !paintToolPatch(dc, ps.rcPaint))
             paintEditor(dc);
         EndPaint(w, &ps);
         return 0;
@@ -659,20 +728,22 @@ bool verifyCapture(bool preview) {
         return false;
     RECT frame{0, 0, width, height};
     FillRect(frozen.dc, &frame, (HBRUSH)GetStockObject(WHITE_BRUSH));
-    auto text = [](int x, int y, const wchar_t *s, int size, int weight, COLORREF color) {
-        auto font = CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-        auto old = SelectObject(frozen.dc, font);
-        SetTextColor(frozen.dc, color);
-        TextOutW(frozen.dc, x, y, s, int(wcslen(s)));
-        SelectObject(frozen.dc, old);
-        DeleteObject(font);
-    };
-    text(128, 48, L"DoSoon    /    版本验收", 17, 400, RGB(88, 102, 113));
-    text(128, 158, L"截图编辑", 26, 600, RGB(29, 47, 54));
-    text(128, 221, L"拖动四边和四角调整大小，拖动选区内部移动位置。", 19, 400, RGB(41, 61, 69));
-    text(128, 271, L"开启画笔后可自由圈画，按住 Shift 拖动画框。", 19, 400, RGB(41, 61, 69));
-    text(128, 321, L"在下方输入备注，按 Enter 确认。", 19, 400, RGB(41, 61, 69));
+    {
+        using namespace Gdiplus;
+        Graphics g(frozen.dc);
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        FontFamily ui(L"Microsoft YaHei UI");
+        auto text = [&](float y, const wchar_t *s, float size, int style, BYTE shade) {
+            Font font(ui.IsAvailable() ? &ui : FontFamily::GenericSansSerif(), size, style, UnitPixel);
+            SolidBrush brush(Color(shade, shade, shade));
+            g.DrawString(s, -1, &font, PointF(128, y), StringFormat::GenericTypographic(), &brush);
+        };
+        text(48, L"DoSoon    /    截图与标注", 17, FontStyleRegular, 100);
+        text(154, L"截图编辑", 26, FontStyleBold, 21);
+        text(221, L"拖动四边和四角调整大小，拖动选区内部移动位置。", 19, FontStyleRegular, 49);
+        text(271, L"开启画笔后可自由圈画，按住 Shift 拖动画框。", 19, FontStyleRegular, 49);
+        text(321, L"在下方输入备注，按 Enter 确认。", 19, FontStyleRegular, 49);
+    }
     if (!prepareEditor(120, width, height)) {
         cancel();
         return false;
@@ -703,7 +774,7 @@ bool verifyCapture(bool preview) {
     drag({450, 350}, {282, 190});
     ok = ok && EqualRect(&r, &e.crop) && e.bar.top > r.bottom && e.bar.right == r.right;
     e.pen = true;
-    drag({326, 264}, {517, 301}, true);
+    drag({326, 264}, {527, 303}, true);
     e.begin({128, 194}, false);
     e.update({173, 191});
     e.update({233, 193});
@@ -712,13 +783,27 @@ bool verifyCapture(bool preview) {
          e.toolAt({e.bar.right - 25, e.bar.top + 20}) == Tool::Confirm &&
          e.toolAt({e.bar.right - 80, e.bar.top + 20}) == Tool::Cancel;
     paintEditor(view.dc);
+    auto confirmButton = e.button(Tool::Confirm);
+    auto buttonColor = [&] {
+        return GetPixel(view.dc, confirmButton.left + e.px(8), confirmButton.top + e.px(8));
+    };
+    e.hover = Tool::Confirm;
+    ok = ok && paintToolPatch(view.dc, confirmButton) && buttonColor() == RGB(54, 54, 54);
+    e.hover = Tool::None;
+    ok = ok && paintToolPatch(view.dc, confirmButton) && buttonColor() == RGB(21, 21, 21);
+    // Red marks must match in the editor and export, with no white halo on dark content.
+    constexpr COLORREF sourceColor = RGB(48, 116, 202);
+    SetPixelV(frozen.dc, 105, 140, sourceColor);
+    RECT dark{312, 272, 340, 287};
+    FillRect(frozen.dc, &dark, (HBRUSH)GetStockObject(BLACK_BRUSH));
     Surface crop;
-    ok = ok && copySelection(crop) && GetPixel(view.dc, 20, 20) != RGB(255, 255, 255) &&
+    auto pixel = [&](int x, int y) { return GetPixel(crop.dc, x - r.left, y - r.top); };
+    ok = ok && copySelection(crop) && GetPixel(view.dc, 20, 20) == RGB(143, 143, 143) &&
          GetPixel(view.dc, 99, 140) == RGB(255, 255, 255) &&
-         GetPixel(crop.dc, 0, 0) == RGB(255, 255, 255) &&
-         GetRValue(GetPixel(crop.dc, 326 - r.left, 280 - r.top)) > 210 &&
-         GetGValue(GetPixel(crop.dc, 326 - r.left, 280 - r.top)) < 100 &&
-         GetGValue(GetPixel(crop.dc, 173 - r.left, 191 - r.top)) < 100;
+         GetPixel(crop.dc, 0, 0) == RGB(255, 255, 255) && pixel(105, 140) == sourceColor &&
+         pixel(323, 280) == RGB(0, 0, 0) && pixel(326, 280) == RGB(240, 56, 62) &&
+         pixel(173, 191) == RGB(240, 56, 62) && GetPixel(view.dc, 326, 280) == pixel(326, 280) &&
+         GetPixel(view.dc, 173, 191) == pixel(173, 191);
     if (preview) {
         auto f = e.field;
         SetWindowPos(e.note, nullptr, f.left, f.top, f.right - f.left, f.bottom - f.top,

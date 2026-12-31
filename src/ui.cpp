@@ -1,8 +1,16 @@
 #include "app.h"
+#include "panel_icons.h"
+#include "panel_tips.h"
+#include <cmath>
 namespace {
-constexpr COLORREF ink = RGB(27, 48, 51), muted = RGB(92, 111, 116), green = RGB(0, 107, 92),
-                   white = RGB(255, 255, 255), pale = RGB(226, 245, 238), line = RGB(227, 235, 234),
-                   fog = RGB(246, 249, 248), orange = RGB(159, 83, 22);
+using panelart::Icon;
+constexpr COLORREF gray(int value) {
+    return RGB(value, value, value);
+}
+constexpr COLORREF ink = gray(21), muted = gray(112), white = gray(255), line = gray(228);
+constexpr int headerHeight = 72, footerHeight = 64, listTop = headerHeight + 2;
+constexpr int indent = 18, firstTitle = 42, rowGap = 6;
+PanelTips tips;
 enum Action {
     None,
     Title,
@@ -18,12 +26,14 @@ enum Action {
     Postpone,
     Details,
     More,
-    Setup
+    Setup,
+    Count
 };
 struct Hit {
     RECT r{};
     Action action = None;
     Id task = 0, step = 0;
+    Text tip;
     Id id() const { return step ? step : task; }
 };
 struct Band {
@@ -44,7 +54,20 @@ WPARAM selectionKeys = 0;
 int limit = 0;
 bool dragging = false;
 POINT start{}, pointer{};
-constexpr int indent = 19, firstTitle = 38;
+POINT panelMouse{-1, -1}, cardMouse{-1, -1};
+bool inList(int y, int height) {
+    return y >= headerHeight && y < height - footerHeight;
+}
+Hit hitAt(HWND w, POINT p, int height) {
+    const auto &hits = w == panel ? rows : buttons;
+    for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+        if ((it->task || it->action == Archive) && !inList(p.y, height))
+            continue;
+        if (PtInRect(&it->r, p))
+            return *it;
+    }
+    return {};
+}
 void selectNode(Id id, WPARAM keys) {
     if (keys & MK_SHIFT) {
         auto find = [](Id node) {
@@ -94,10 +117,12 @@ Branches branches(Id origin) {
 }
 Landing landing(int height) {
     Landing result;
-    if (pointer.y < 72 || pointer.y >= height - 32 || moving.roots.empty())
+    if (!inList(pointer.y, height) || moving.roots.empty())
         return result;
     for (auto it = bands.begin(); it != bands.end(); ++it) {
-        int end = it + 1 == bands.end() ? it->bottom + 3 : std::min(it->bottom + 3, (it + 1)->top);
+        int end = it->bottom + rowGap;
+        if (it + 1 != bands.end())
+            end = std::min(end, (it + 1)->top);
         if (pointer.y < it->top || pointer.y >= end)
             continue;
         // In the indentation gutter, select the nearest title column. A shallower
@@ -159,29 +184,36 @@ Text age(Id created) {
         return num(d / 3600) + L" 小时前";
     return num(d / 86400) + L" 天前";
 }
+constexpr int cardHeader = 60, cardFooter = 68, cardRow = 46, nextLine = 23;
+int reminderRowHeight(const Task &t) {
+    return cardRow + (t.next().empty() ? 0 : nextLine);
+}
 struct Canvas {
     HDC dc;
     int width, height;
-    POINT mouse;
+    POINT mouse{-1, -1};
     std::vector<Hit> &hits;
-    HFONT font[6]{};
+    std::unique_ptr<Gdiplus::Font> font[8];
     Id task = 0, step = 0;
     Canvas(HWND w, HDC dc, int width, int height)
         : dc(dc), width(width), height(height), hits(w == panel ? rows : buttons) {
-        hits.clear();
-        GetCursorPos(&mouse);
-        ScreenToClient(w, &mouse);
-        DPtoLP(dc, &mouse, 1);
-        SetBkMode(dc, TRANSPARENT);
-        int sizes[] = {13, 15, 16, 22, 15, 16};
-        for (size_t i = 0; i < std::size(sizes); ++i)
-            font[i] = CreateFontW(-sizes[i], 0, 0, 0, i == 2 || i == 3 || i == 5 ? 600 : 400,
-                                  0, 0, i >= 4, DEFAULT_CHARSET, 0, 0,
-                                  CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    }
-    ~Canvas() {
-        for (auto f : font)
-            DeleteObject(f);
+        // A save notification can be painted while the reminder is still clickable.
+        if (w != toast)
+            hits.clear();
+        if (w != toast)
+            mouse = w == panel ? panelMouse : cardMouse;
+        using namespace Gdiplus;
+        FontFamily ui(L"Microsoft YaHei UI"), latin(L"Segoe UI");
+        const FontFamily *brand = latin.IsAvailable() ? &latin : FontFamily::GenericSansSerif();
+        const FontFamily *body = ui.IsAvailable() ? &ui : brand;
+        const float sizes[] = {13, 15, 16, 23.5f, 15, 16, 13, 14};
+        for (size_t i = 0; i < std::size(sizes); ++i) {
+            bool english = i == 3 || i == 6;
+            int style = english || i == 2 || i == 5 ? FontStyleBold : FontStyleRegular;
+            if (i == 4 || i == 5)
+                style |= FontStyleStrikeout;
+            font[i] = std::make_unique<Font>(english ? brand : body, sizes[i], style, UnitPixel);
+        }
     }
     void box(int x, int y, int a, int b, COLORREF color, int radius = 0) {
         auto brush = CreateSolidBrush(color);
@@ -192,78 +224,127 @@ struct Canvas {
         SelectObject(dc, old);
         DeleteObject(brush);
     }
-    void label(Text s, int x, int y, int a, int b, int f = 1, COLORREF color = ink,
+    void label(const Text &s, int x, int y, int a, int b, int f = 1, COLORREF color = ink,
                int align = DT_LEFT) {
-        RECT r{x, y, x + a, y + b};
-        SetTextColor(dc, color);
-        auto old = SelectObject(dc, font[f]);
-        DrawTextW(dc, s.c_str(), -1, &r,
-                  align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(dc, old);
+        using namespace Gdiplus;
+        Graphics g(dc);
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        StringFormat format(StringFormat::GenericTypographic());
+        format.SetFormatFlags(StringFormatFlagsNoWrap);
+        format.SetTrimming(StringTrimmingEllipsisCharacter);
+        format.SetAlignment(align == DT_CENTER  ? StringAlignmentCenter
+                            : align == DT_RIGHT ? StringAlignmentFar
+                                                : StringAlignmentNear);
+        format.SetLineAlignment(StringAlignmentCenter);
+        SolidBrush brush(Color(GetRValue(color), GetGValue(color), GetBValue(color)));
+        g.DrawString(s.c_str(), -1, font[f].get(), RectF(REAL(x), REAL(y), REAL(a), REAL(b)), &format,
+                     &brush);
     }
-    bool hit(Action action, int x, int y, int a, int b) {
+    Gdiplus::RectF measure(const Text &s, int f, int span = 0) {
+        using namespace Gdiplus;
+        Graphics g(dc);
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        RectF size;
+        g.MeasureString(s.c_str(), -1, font[f].get(), RectF(0, 0, REAL(span), 0),
+                        StringFormat::GenericTypographic(), &size);
+        return size;
+    }
+    bool hit(Action action, int x, int y, int a, int b, Text tip = {}) {
         RECT r{x, y, x + a, y + b};
-        hits.push_back({r, action, task, step});
+        hits.push_back({r, action, task, step, std::move(tip)});
+        if ((task || action == Archive) && !inList(mouse.y, height))
+            return false;
         return PtInRect(&r, mouse) != 0;
     }
-    void button(Text s, Action action, int x, int y, int a, int b, bool solid = false,
-                bool subtle = false) {
-        bool hot = hit(action, x, y, a, b);
-        if (!subtle || hot)
-            box(x, y, a, b, solid ? (hot ? RGB(0, 85, 72) : green) : (hot ? RGB(205, 237, 227) : pale),
-                12);
-        label(s, x, y, a, b, b >= 34 ? 1 : 0, solid ? white : green, DT_CENTER);
+    void iconButton(Action action, Icon icon, const wchar_t *tip, int cx, int cy, int side, int size) {
+        int x = cx - side / 2, y = cy - side / 2;
+        bool hot = hit(action, x, y, side, side, tip) && !dragging;
+        bool primary = action == AddScreenshot || action == Ask;
+        bool light = action == Close || action == Details || action == More;
+        if (action != Toggle || hot) {
+            auto fill = primary ? (hot ? gray(54) : ink) : hot ? gray(221) : gray(light ? 246 : 241);
+            panelart::fillRound(dc, x, y, side, side, side / 4, fill);
+        }
+        auto color = primary ? white : action == Toggle ? gray(84) : light ? gray(61) : gray(31);
+        panelart::drawIcon(dc, icon, cx, cy, size, color);
+    }
+    void brand(int active, int barHeight, int right, bool sidebar) {
+        int nameWidth = int(std::ceil(measure(L"DoSoon", 3).Width));
+        label(L"DoSoon", 18, -1, std::min(nameWidth + 3, right - 24), barHeight, 3);
+        if (!active)
+            return;
+        Text count = num(active);
+        int x = 18 + nameWidth + 10, y = barHeight / 2 - 12;
+        int digits = std::max(10, int(std::ceil(measure(count, 6).Width)) + 2);
+        int badge = digits + 36;
+        if (x + badge >= right - 5)
+            return;
+        if (sidebar)
+            hit(Count, x, y, badge, 24, count + L" 项待处理");
+        panelart::fillRound(dc, x, y, badge, 24, 12, gray(242));
+        panelart::drawIcon(dc, Icon::List, x + 15, y + 12, 15, gray(61));
+        label(count, x + 26, y - 1, digits, 24, 6, gray(38), DT_CENTER);
+    }
+    void header(int active) {
+        box(0, 0, width, headerHeight, white);
+        box(0, headerHeight - 1, width, 1, line);
+        brand(active, headerHeight, width - 141, true);
+        iconButton(AddScreenshot, Icon::Crop, L"截图", width - 123, 36, 36, 21);
+        iconButton(AddText, Icon::Type, L"文本", width - 80, 36, 36, 21);
+        iconButton(Close, Icon::Close, L"关闭", width - 37, 36, 36, 19);
+    }
+    void reminderAction(Action action, Icon icon, const Text &caption, int x, int span) {
+        constexpr int buttonHeight = 36, iconSize = 19, gap = 8;
+        int y = height - (cardFooter + buttonHeight) / 2;
+        bool primary = action == All;
+        bool hot = hit(action, x, y, span, buttonHeight);
+        auto fill = primary ? (hot ? gray(54) : ink) : (hot ? gray(220) : gray(241));
+        auto fg = primary ? white : ink;
+        panelart::fillRound(dc, x, y, span, buttonHeight, 9, fill);
+        int textWidth = int(std::ceil(measure(caption, 7).Width));
+        int inset = std::max(8, (span - iconSize - gap - textWidth) / 2);
+        int textX = x + inset + iconSize + gap;
+        panelart::drawIcon(dc, icon, x + inset + iconSize / 2, y + buttonHeight / 2, iconSize, fg);
+        label(caption, textX, y, x + span - textX - 4, buttonHeight, 7, fg);
     }
     void reminder() {
-        label(L"待会儿    ·    " + num(showing.size()) + L" 件事", 20, 10, width - 40, 32, 2, green);
-        int y = 52;
-        for (Id id : showing)
-            if (auto t = findTask(id)) {
-                box(20, y - 5, width - 40, 1, line);
-                label(opt.privateCard ? L"有一件待处理事项" : t->title, 20, y, width - 86, 28, 2);
-                if (!opt.privateCard) {
-                    label(progress(*t), width - 66, y, 46, 28, 0, green, DT_RIGHT);
-                    if (!t->next().empty()) {
-                        label(L"下一步  ·  " + t->next(), 20, y + 28, width - 40, 23, 0, muted);
-                        y += 25;
-                    }
-                }
-                y += 40;
+        brand(int(showing.size()), cardHeader, width - 18, false);
+        int y = cardHeader;
+        if (opt.privateCard) {
+            box(18, y, width - 36, 1, line);
+            label(L"有 " + num(showing.size()) + L" 件待处理事项", 18, y, width - 36, cardRow, 2);
+        } else {
+            for (auto id : showing) {
+                auto t = findTask(id);
+                if (!t)
+                    continue;
+                box(18, y, width - 36, 1, line);
+                auto status = progress(*t);
+                int reserve = status.empty() ? 0 : int(std::ceil(measure(status, 0).Width)) + 15;
+                label(t->title, 18, y + 5, width - 36 - reserve, 36, 2);
+                if (reserve)
+                    label(status, width - 18 - reserve, y + 5, reserve, 36, 0, muted, DT_RIGHT);
+                auto next = t->next();
+                if (!next.empty())
+                    label(L"下一步  ·  " + next, 18, y + 35, width - 36, 22, 0, muted);
+                y += reminderRowHeight(*t);
             }
-        int half = (width - 48) / 2;
-        button(L"查看全部", All, 18, height - 54, half, 36, true);
-        button(L"稍后  " + num(opt.minutes) + L" 分钟", Postpone, 28 + half, height - 54, half, 36);
-    }
-    // Measure and paint the same runs, including long filenames without spaces.
-    int wrapped(const Text &s, int x, int y, int span, int f, COLORREF color, bool draw) {
-        auto old = SelectObject(dc, font[f]);
-        TEXTMETRICW tm{};
-        GetTextMetricsW(dc, &tm);
-        int lineHeight = tm.tmHeight + 3, h = 0;
-        SetTextColor(dc, color);
-        for (size_t at = 0; at < s.size();) {
-            int fit = 0, left = int(s.size() - at);
-            SIZE extent{};
-            GetTextExtentExPointW(dc, s.data() + at, left, span - 3, &fit, nullptr, &extent);
-            fit = std::max(1, fit);
-            if (fit < left) {
-                if (IS_HIGH_SURROGATE(s[at + fit - 1]))
-                    fit = std::max(1, fit - 1);
-                else if (iswalnum(s[at + fit]) && s[at + fit] < 128) {
-                    int cut = fit;
-                    while (cut > fit / 2 && s[at + cut - 1] != L' ')
-                        --cut;
-                    if (cut > fit / 2)
-                        fit = cut;
-                }
-            }
-            if (draw && y + h + lineHeight > 72 && y + h < height - 32)
-                TextOutW(dc, x, y + h, s.data() + at, fit);
-            h += lineHeight;
-            at += fit;
         }
-        SelectObject(dc, old);
-        return h;
+        box(18, height - cardFooter, width - 36, 1, line);
+        constexpr int margin = 18, gap = 12;
+        int span = (width - 2 * margin - gap) / 2;
+        reminderAction(All, Icon::Open, L"查看全部", margin, span);
+        reminderAction(Postpone, Icon::Clock, L"稍后 " + num(opt.minutes) + L" 分钟",
+                       width - margin - span, span);
+    }
+    // Use the same typographic layout for wrapping, hit bounds and painting.
+    void wrapped(const Text &s, int x, int y, int span, int f, COLORREF color) {
+        using namespace Gdiplus;
+        Graphics g(dc);
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        RectF layout(REAL(x), REAL(y), REAL(span), 0);
+        SolidBrush brush(Color(GetRValue(color), GetGValue(color), GetBValue(color)));
+        g.DrawString(s.c_str(), -1, font[f].get(), layout, StringFormat::GenericTypographic(), &brush);
     }
     int node(const Task &t, const Step *s, int y) {
         task = t.id;
@@ -272,41 +353,49 @@ struct Canvas {
         int depth = s ? s->depth : 0;
         bool branch = s ? s->branch : !t.steps.empty();
         bool done = (s ? s->done : t.done) != 0;
-        int x = firstTitle - 30 + std::min(depth, 7) * indent;
-        int end = width - 86 - (!s && branch ? 48 : 0);
+        int column = firstTitle + std::min(depth, 7) * indent;
+        int x = column - 32;
+        int titleX = column - (s && !branch ? 6 : 0);
+        int end = width - 60 - (!s && branch ? 38 : 0);
         auto &title = s ? s->title : t.title;
         int f = (s ? 1 : 2) + (done ? 3 : 0);
-        int span = std::max(40, end - x - 30);
-        int textHeight = wrapped(title, x + 30, y, span, f, ink, false);
-        int head = std::max(s ? 36 : 40, textHeight + 14);
+        int span = std::max(37, end - titleX - 3);
+        int textHeight = int(std::ceil(measure(title, f, span).Height));
+        int head = std::max(s ? 40 : 44, textHeight + 14);
         int h = head + (s ? 0 : 32);
         bands.push_back({id, s ? s->parent : 0, y, y + h, x, depth, done, !s && (t.pending || t.failed)});
-        if (y + h > 72 && y < height - 32) {
+        if (y + h > headerHeight && y < height - footerHeight) {
             RECT bounds{6, y, width - 9, y + h};
-            bool hot = !dragging && PtInRect(&bounds, mouse);
+            bool hot = !dragging && inList(mouse.y, height) && PtInRect(&bounds, mouse);
             bool highlighted = dragging ? moving.carried.count(id) != 0 : selected.count(id) != 0;
             if (done || hot || highlighted) {
-                auto fill = hot ? RGB(219, 242, 235) : highlighted ? pale : RGB(240, 243, 246);
-                box(6, y + 1, width - 15, h - 2, fill, 10);
+                auto fill = highlighted ? gray(233) : hot ? gray(246) : gray(249);
+                panelart::fillRound(dc, 6, y + 1, width - 15, h - 2, 7, fill);
             }
             if (hot || highlighted)
-                box(6, y + 6, 3, h - 12, green, 3);
+                box(6, y + 6, 3, h - 12, highlighted ? ink : gray(160), 3);
             if (depth > 7)
                 label(L"第 " + num(depth + 1) + L" 层", x - 78, y + 4, 62, 28, 0, muted, DT_RIGHT);
+            int cy = y + (s ? 20 : 23);
             if (s)
-                box(x - 7, y, 1, h, line);
-            if (branch)
-                button(isFolded(id, done) ? L"▸" : L"▾", Toggle, x, y + 5, 28, 28, false, true);
-            else if (s || done)
-                label(done ? L"✓" : L"·", x, y + 3, 28, 30, 2, green, DT_CENTER);
-            else
-                box(x + 11, y + 17, 7, 7, line, 7);
-            hit(Title, x + 29, y, end - x - 29, head);
-            wrapped(title, x + 30, y + (head - textHeight) / 2, span, f,
-                    done ? RGB(96, 112, 128) : hot ? green : ink, true);
+                panelart::branch(dc, column - 2 * indent, y, branch ? 8 : 17, cy - y, gray(205));
+            if (branch) {
+                bool collapsed = isFolded(id, done);
+                iconButton(Toggle, collapsed ? Icon::ChevronRight : Icon::ChevronDown,
+                           collapsed ? L"展开" : L"折叠", x + 14, cy, 28, 15);
+            } else if (!s) {
+                if (done)
+                    panelart::drawIcon(dc, Icon::Check, x + 14, cy, 15, muted);
+                else
+                    panelart::fillRound(dc, x + 11, cy - 3, 6, 6, 3, gray(170));
+            }
+            hit(Title, titleX, y, end - titleX, head);
+            int titleY = y + (head - textHeight) / 2 + (s ? 0 : 2);
+            wrapped(title, titleX, titleY, span, f, done ? muted : ink);
             if (!s && branch)
-                label(progress(t), end, y + 5, 48, 30, 0, green, DT_CENTER);
-            button(done ? L"撤销" : L"完成", Done, width - 76, y + 5, 58, 28, false, !!s);
+                label(progress(t), end - 5, cy - 15, 50, 30, 0, gray(98), DT_CENTER);
+            iconButton(Done, done ? Icon::Undo : Icon::Check, done ? L"撤销完成" : L"完成", width - 37,
+                       cy, 28, 18);
             if (!s) {
                 Text info = t.app + L" · " + age(t.created);
                 if (t.pending)
@@ -317,22 +406,22 @@ struct Canvas {
                     info = L"待确认 · " + t.app;
                 else if (t.later && t.due > now())
                     info += L" · " + num((t.due - now() + 59) / 60) + L" 分钟后提醒";
-                int meta = width - 96 - (t.image ? 56 : 0);
-                hit(Details, 38, y + head, meta, 28);
-                label(info, 38, y + head, meta, 28, 0, t.failed || t.unclear ? orange : muted);
+                int meta = width - firstTitle - (t.image ? 100 : 60);
+                hit(Details, firstTitle, y + head, meta, 28);
+                label(info, firstTitle, y + head, meta, 28, 0, t.failed || t.unclear ? ink : muted);
                 if (t.image)
-                    button(L"原图", Details, 38 + meta, y + head, 50, 28, false, true);
-                button(L"•••", More, width - 50, y + head, 32, 28, false, true);
+                    iconButton(Details, Icon::Picture, L"查看原图", width - 78, y + head + 14, 28, 18);
+                iconButton(More, Icon::More, L"更多", width - 37, y + head + 14, 28, 18);
             }
         }
         y += h;
         if (!s && confirm == task) {
-            box(18, y, width - 36, 36, RGB(255, 245, 228), 10);
-            label(L"还有 " + num(t.leaves() - t.progress()) + L" 步，全部完成？", 30, y,
-                  width - 174, 36, 0, orange);
-            button(L"确认", Ask, width - 142, y + 4, 56, 28, true);
-            button(L"取消", Abort, width - 82, y + 4, 56, 28, false, true);
-            y += 40;
+            panelart::fillRound(dc, 18, y, width - 36, 38, 7, gray(245));
+            label(L"还有 " + num(t.leaves() - t.progress()) + L" 步，全部完成？", 30, y, width - 130, 38,
+                  0, ink);
+            iconButton(Ask, Icon::Check, L"确认全部完成", width - 78, y + 19, 28, 18);
+            iconButton(Abort, Icon::Cancel, L"取消", width - 37, y + 19, 28, 18);
+            y += 42;
         }
         return y;
     }
@@ -347,15 +436,17 @@ struct Canvas {
                 hidden = s.branch && isFolded(s.id, s.done != 0) ? s.depth : 0;
             }
         }
-        if (y >= 72 && y < height - 32)
-            box(18, y, width - 36, 1, line);
-        return y + 3;
+        y += rowGap;
+        if (y >= headerHeight && y < height - footerHeight)
+            box(18, y - 1, width - 36, 1, gray(235));
+        return y;
     }
     void list() {
         bands.clear();
-        int y = 74 - scroll;
+        int y = listTop - scroll;
         int saved = SaveDC(dc);
-        IntersectClipRect(dc, 0, 72, width, height - 32);
+        int bottom = height - footerHeight;
+        IntersectClipRect(dc, 0, headerHeight, width, bottom);
         int active = 0;
         for (auto &t : tasks)
             if (!t.done) {
@@ -364,15 +455,17 @@ struct Canvas {
             }
         if (!active) {
             label(L"现在没有待处理的事", 10, y + 22, width - 20, 34, 2, ink, DT_CENTER);
-            label(L"点击右上角「截图」或「文本」添加任务", 10, y + 56, width - 20, 22, 0, muted, DT_CENTER);
+            label(L"点击右上角的截图图标或 T 添加任务", 10, y + 56, width - 20, 22, 0, muted, DT_CENTER);
             y += 110;
         }
         task = step = 0;
-        if (y + 44 > 72 && y < height - 32) {
+        if (y + 44 > headerHeight && y < bottom) {
             bool hot = hit(Archive, 0, y, width, 44);
-            box(1, y, width - 2, 43, hot ? pale : fog);
-            label(Text(showDone ? L"▾    " : L"▸    ") + L"已完成   " + num(tasks.size() - active),
-                  19, y, width - 38, 44, 1, muted);
+            box(1, y, width - 2, 44, hot ? gray(235) : gray(247));
+            box(1, y - 1, width - 2, 1, gray(234));
+            panelart::drawIcon(dc, showDone ? Icon::ChevronDown : Icon::ChevronRight, 24, y + 22, 15,
+                               gray(84));
+            label(L"已完成  " + num(tasks.size() - active), firstTitle, y, width - 60, 44, 7, gray(96));
         }
         y += 44;
         if (showDone)
@@ -395,37 +488,33 @@ struct Canvas {
         auto drop = dragging && pointer.x >= 0 && pointer.x < width ? landing(height) : Landing{};
         if (drop.id) {
             if (drop.where == Drop::Inside) {
-                auto brush = CreateSolidBrush(green);
+                auto brush = CreateSolidBrush(ink);
                 RECT outline{drop.x, drop.y, width - 10, drop.bottom};
                 FrameRect(dc, &outline, brush);
                 InflateRect(&outline, -1, -1);
                 FrameRect(dc, &outline, brush);
                 DeleteObject(brush);
             } else {
-                int bar = std::clamp(drop.y, 74, std::max(74, height - 35));
-                box(drop.x, bar - 1, width - drop.x - 12, 3, green);
-                box(drop.x, bar - 3, 7, 7, green, 7);
+                int bar = std::clamp(drop.y, listTop, std::max(listTop, bottom - 3));
+                box(drop.x, bar - 1, width - drop.x - 12, 3, ink);
+                box(drop.x, bar - 3, 7, 7, ink, 7);
             }
         }
         RestoreDC(dc, saved);
-        limit = std::max(0, y + scroll - height + 36);
+        limit = std::max(0, y + scroll - bottom + 4);
         if (limit > 0) {
-            int track = height - 116, thumb = std::max(20, track * track / (track + limit));
-            box(width - 5, 78 + MulDiv(scroll, track - thumb, limit), 3, thumb, RGB(173, 198, 190), 3);
+            int track = std::max(20, bottom - headerHeight - 12);
+            int thumb = std::max(20, track * track / (track + limit));
+            box(width - 5, headerHeight + 6 + MulDiv(scroll, track - thumb, limit), 3, thumb, gray(188),
+                3);
         }
         task = step = 0;
-        box(0, 0, width, 72, white);
-        box(0, 71, width, 1, line);
-        label(L"待会儿", 20, 15, 96, 38, 3);
-        label(L"待处理  " + num(active), 105, 18, width - 295, 34, 1, green);
-        button(L"截图", AddScreenshot, width - 185, 18, 58, 36, true);
-        button(L"文本", AddText, width - 119, 18, 58, 36);
-        button(L"×", Close, width - 54, 18, 36, 36, false, true);
-        box(0, height - 32, width, 32, fog);
-        label(dragging ? drop.hint : selected.empty() ? L"拖动排序或分层    Ctrl 多选    Shift 连选"
-                               : L"已选 " + num(selected.size()) + L" 项    拖动所选项一起移动",
-              18, height - 32, width - 100, 32, 0, muted);
-        button(L"设置", Setup, width - 70, height - 30, 54, 28, false, true);
+        header(active);
+        box(0, bottom, width, footerHeight, white);
+        if (dragging || !selected.empty())
+            label(dragging ? drop.hint : L"已选 " + num(selected.size()) + L" 项", 18, height - 53,
+                  width - 80, 36, 0, muted);
+        iconButton(Setup, Icon::Settings, L"设置", width - 37, height - 35, 36, 19);
     }
 };
 
@@ -513,6 +602,15 @@ void context(Hit h) {
     refresh();
 }
 } // namespace
+int reminderHeight() {
+    int height = cardHeader + cardFooter;
+    if (opt.privateCard)
+        return height + cardRow;
+    for (auto id : showing)
+        if (auto t = findTask(id))
+            height += reminderRowHeight(*t);
+    return height;
+}
 void paint(HWND w) {
     PAINTSTRUCT ps;
     HDC screenDC = BeginPaint(w, &ps);
@@ -530,19 +628,19 @@ void render(HWND w, HDC screenDC, RECT r, UINT dpi) {
     auto dc = CreateCompatibleDC(screenDC);
     auto bmp = CreateCompatibleBitmap(screenDC, r.right, r.bottom);
     auto old = SelectObject(dc, bmp);
+    FillRect(dc, &r, HBRUSH(GetStockObject(w == toast ? BLACK_BRUSH : WHITE_BRUSH)));
     int width = MulDiv(r.right, 96, dpi), height = MulDiv(r.bottom, 96, dpi);
     SetMapMode(dc, MM_ANISOTROPIC);
     SetWindowExtEx(dc, 96, 96, nullptr);
     SetViewportExtEx(dc, dpi, dpi, nullptr);
     Canvas c(w, dc, width, height);
-    c.box(0, 0, width, height, w == toast ? green : white);
     if (w == panel) {
         c.list();
         int previousScroll = scroll;
         if (scrollTarget) {
             for (auto &band : bands)
                 if (band.id == scrollTarget)
-                    scroll += band.top - 74;
+                    scroll += band.top - listTop;
             scrollTarget = 0;
         }
         scroll = std::clamp(scroll, 0, limit);
@@ -554,10 +652,10 @@ void render(HWND w, HDC screenDC, RECT r, UINT dpi) {
     } else if (w == card)
         c.reminder();
     else
-        c.label(L"✓   已记下", 0, 0, width, height, 2, white, DT_CENTER);
+        c.label(L"记下了", 0, 0, width, height, 2, white, DT_CENTER);
     if (w != toast) {
         RECT border{0, 0, width, height};
-        auto b = CreateSolidBrush(line);
+        auto b = CreateSolidBrush(gray(220));
         FrameRect(dc, &border, b);
         DeleteObject(b);
     }
@@ -576,6 +674,7 @@ void titleClick() {
             detail(*t, h.step);
 }
 void cancelDrag() {
+    tips.hide();
     pressed = {};
     dragging = false;
     moving = {};
@@ -589,14 +688,75 @@ void dragTick() {
     RECT r{};
     GetClientRect(panel, &r);
     int height = MulDiv(r.bottom, 96, GetDpiForWindow(panel));
-    int delta = pointer.y < 98 ? -16 : pointer.y > height - 58 ? 16 : 0;
+    int delta = pointer.y < headerHeight + 26 ? -16 : pointer.y > height - footerHeight - 26 ? 16 : 0;
     if (delta) {
         scroll = std::clamp(scroll + delta, 0, limit);
         redraw(panel);
     }
 }
+void hidePanelTip() {
+    tips.hide();
+}
+void updateHover(HWND w, POINT client) {
+    auto dpi = GetDpiForWindow(w);
+    RECT r{};
+    GetClientRect(w, &r);
+    int width = MulDiv(r.right, 96, dpi), height = MulDiv(r.bottom, 96, dpi);
+    POINT next{MulDiv(client.x, 96, dpi), MulDiv(client.y, 96, dpi)};
+    auto &last = w == panel ? panelMouse : cardMouse;
+    // Row backgrounds cover more than the title's click target. Moving between
+    // the title, metadata and whitespace keeps the same row highlighted.
+    auto target = [&](POINT p) {
+        Id row = 0;
+        if (w == panel && inList(p.y, height) && p.x >= 6 && p.x < width - 9) {
+            for (const auto &b : bands)
+                if (p.y >= b.top && p.y < b.bottom) {
+                    row = b.id;
+                    break;
+                }
+        }
+        auto h = hitAt(w, p, height);
+        if (h.action == Title || h.action == Count || (h.action == Details && h.tip.empty()))
+            h.action = None;
+        return std::make_pair(row, h.action);
+    };
+    if (target(last) != target(next))
+        redraw(w);
+    last = next;
+}
+Text panelTipAt(POINT p, RECT *bounds) {
+    auto dpi = GetDpiForWindow(panel);
+    RECT r{};
+    GetClientRect(panel, &r);
+    auto h = hitAt(panel, {MulDiv(p.x, 96, dpi), MulDiv(p.y, 96, dpi)}, MulDiv(r.bottom, 96, dpi));
+    if (bounds)
+        *bounds = h.r;
+    return h.tip;
+}
+// Off-screen interaction tests need actual row positions after text wrapping and folding.
+RECT panelRowBounds(Id id) {
+    for (auto &b : bands) {
+        if (b.id == id) {
+            RECT r{};
+            GetClientRect(panel, &r);
+            return {b.x, b.top, MulDiv(r.right, 96, GetDpiForWindow(panel)) - 9, b.bottom};
+        }
+    }
+    throw std::runtime_error("missing panel row");
+}
 void click(HWND w, UINT message, POINT p, WPARAM keys) {
-    auto &hits = w == panel ? rows : buttons;
+    if (w == panel) {
+        if (message == WM_MOUSEMOVE && GetCapture() != panel) {
+            if (!busy && !(keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) {
+                RECT bounds{};
+                auto text = panelTipAt(p, &bounds);
+                tips.move(w, p, text, bounds);
+            } else
+                tips.hide();
+            return;
+        }
+        tips.hide();
+    }
     auto dpi = GetDpiForWindow(w);
     p = {MulDiv(p.x, 96, dpi), MulDiv(p.y, 96, dpi)};
     RECT r;
@@ -641,15 +801,7 @@ void click(HWND w, UINT message, POINT p, WPARAM keys) {
         }
         pressed = origin;
     }
-    Hit h;
-    for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
-        if (w == panel && it->task && (p.y < 72 || p.y >= MulDiv(r.bottom, 96, dpi) - 32))
-            continue;
-        if (PtInRect(&it->r, p)) {
-            h = *it;
-            break;
-        }
-    }
+    Hit h = hitAt(w, p, MulDiv(r.bottom, 96, dpi));
     // Windows may classify a quick press after Ctrl/Shift selection as a double click.
     bool selecting = (keys & (MK_CONTROL | MK_SHIFT)) || (h.action == Title && selected.count(h.id()));
     if (message == WM_LBUTTONDOWN || (message == WM_LBUTTONDBLCLK && selecting)) {
@@ -671,7 +823,7 @@ void click(HWND w, UINT message, POINT p, WPARAM keys) {
     }
     if (message == WM_RBUTTONUP) {
         KillTimer(host, TitleClick);
-        if (!h.task && w == panel && p.y >= 72 && p.y < MulDiv(r.bottom, 96, dpi) - 32) {
+        if (!h.task && w == panel && inList(p.y, MulDiv(r.bottom, 96, dpi))) {
             for (auto &row : rows)
                 if (row.task && p.y >= row.r.top && p.y < row.r.bottom) {
                     h = row;
@@ -694,6 +846,8 @@ void click(HWND w, UINT message, POINT p, WPARAM keys) {
     }
     bool completed = false;
     switch (h.action) {
+    case Count:
+        return;
     case Title:
         selected.clear();
         selectionAnchor = h.id();

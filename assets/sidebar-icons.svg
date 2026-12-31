@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 228 72" width="684" height="216">
+  <title>DoSoon · 侧栏与提醒图标</title>
+  <desc>24 × 24 矢量图标原稿，列表徽标采用 18 × 18 网格。应用内由 src/panel_icons.h 绘制。</desc>
+  <defs>
+    <g id="crop" fill="none" stroke="#151515" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M6 2v16h16M2 6h4m3.5 0H18v8.5M18 18v4"/>
+    </g>
+    <g id="type" fill="#151515">
+      <path d="M2.9 3h18.2l.35 5.45h-1.37C19.52 5.58 18.9 4.8 16.4 4.8h-2.7v12.9c0 1.43.46 1.8 3.1 1.95V21H7.2v-1.35c2.64-.15 3.1-.52 3.1-1.95V4.8H7.6c-2.5 0-3.12.78-3.68 3.65H2.55Z"/>
+    </g>
+    <g id="close" stroke="#434343" stroke-width="2" stroke-linecap="round">
+      <path d="m5.5 5.5 13 13m0-13-13 13"/>
+    </g>
+    <g id="check" fill="none" stroke="#202020" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m4.4 12.4 4.85 4.85L19.7 6.8"/>
+    </g>
+    <g id="picture" fill="none" stroke="#414141" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="2.5" y="3.5" width="19" height="17" rx="3.2"/>
+      <circle cx="8" cy="9" r="1.7" fill="#414141" stroke="none"/>
+      <path d="m4.2 20 5.4-5.5 2.45 2.35L17.8 11l3.7 3.8"/>
+    </g>
+    <g id="more" fill="#393939">
+      <circle cx="4.5" cy="12" r="1.9"/>
+      <circle cx="12" cy="12" r="1.9"/>
+      <circle cx="19.5" cy="12" r="1.9"/>
+    </g>
+    <g id="chevron" fill="none" stroke="#545454" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m9 5.5 6.5 6.5L9 18.5"/>
+    </g>
+    <g id="settings" fill="none" stroke="#222" stroke-width="1.85" stroke-linejoin="round">
+      <path d="M10.25 1.75h3.5l.62 2.45a8.2 8.2 0 0 1 1.48.61l2.17-1.29 2.46 2.46-1.29 2.17a8.2 8.2 0 0 1 .61 1.48l2.45.62v3.5l-2.45.62a8.2 8.2 0 0 1-.61 1.48l1.29 2.17-2.46 2.46-2.17-1.29a8.2 8.2 0 0 1-1.48.61l-.62 2.45h-3.5l-.62-2.45a8.2 8.2 0 0 1-1.48-.61l-2.17 1.29-2.46-2.46 1.29-2.17a8.2 8.2 0 0 1-.61-1.48l-2.45-.62v-3.5l2.45-.62a8.2 8.2 0 0 1 .61-1.48L3.52 5.98l2.46-2.46 2.17 1.29a8.2 8.2 0 0 1 1.48-.61Z"/>
+      <circle cx="12" cy="12" r="3.5"/>
+    </g>
+    <g id="list" transform="translate(3 3)" fill="#3d3d3d">
+      <circle cx="2.2" cy="4" r="1.35"/>
+      <circle cx="2.2" cy="9" r="1.35"/>
+      <circle cx="2.2" cy="14" r="1.35"/>
+      <path d="M6.5 4h10m-10 5h10m-10 5h6.5" fill="none" stroke="#3d3d3d" stroke-width="1.65" stroke-linecap="round"/>
+    </g>
+    <path id="undo" d="M9 4 3.5 9.5 9 15M3.5 9.5H15.5a5 5 0 0 1 0 10H10" fill="none"
+          stroke="#202020" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path id="open" d="M5 19 18.5 5.5M7 5.5H18.5V17" fill="none" stroke="#151515"
+          stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="clock" fill="none" stroke="#151515" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9.5"/>
+      <path d="M12 6.5V12L16 14.5"/>
+    </g>
+  </defs>
+  <rect width="228" height="72" fill="#fff"/>
+  <g transform="translate(12 8)">
+    <use xlink:href="#crop"/>
+    <use xlink:href="#type" x="36"/>
+    <use xlink:href="#close" x="72"/>
+    <use xlink:href="#settings" x="108"/>
+    <use xlink:href="#list" x="144"/>
+    <use xlink:href="#open" x="180"/>
+    <use xlink:href="#check" y="32"/>
+    <use xlink:href="#undo" x="36" y="32"/>
+    <use xlink:href="#picture" x="72" y="32"/>
+    <use xlink:href="#more" x="108" y="32"/>
+    <use xlink:href="#chevron" x="144" y="32"/>
+    <use xlink:href="#clock" x="180" y="32"/>
+  </g>
+</svg>

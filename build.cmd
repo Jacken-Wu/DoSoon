@@ -17,6 +17,7 @@ set "libs=winsqlite3.lib windowsapp.lib advapi32.lib winhttp.lib crypt32.lib use
 rc /nologo /c65001 /fo app.res ..\src\app.rc || exit /b 1
 cl %flags% /MP /c ..\src\store.cpp ..\src\cloud.cpp ..\src\main.cpp ..\src\dialogs.cpp ..\src\placement.cpp ..\src\sound.cpp ..\src\capture.cpp ..\src\ui.cpp ..\tests\benchmark.cpp || exit /b 1
 link /nologo /manifest:embed /subsystem:windows /out:DoSoon.exe main.obj store.obj cloud.obj dialogs.obj placement.obj sound.obj capture.obj ui.obj benchmark.obj app.res %libs% || exit /b 1
+.\DoSoon.exe --refresh-icon
 if /i "%1"=="test" (
  cl %flags% ..\tests\test.cpp store.obj cloud.obj sound.obj %libs% /Fe:tests.exe || exit /b 1
  tests.exe || exit /b 1

@@ -93,7 +93,7 @@ inline bool inside(HWND w) {
     return PtInRect(&r, p) != 0;
 }
 inline void error(const wchar_t *msg) {
-    MessageBoxW(nullptr, msg, L"待会儿 · DoSoon", MB_ICONERROR | MB_TOPMOST);
+    MessageBoxW(nullptr, msg, L"DoSoon", MB_ICONERROR | MB_TOPMOST);
 }
 struct Modal {
     bool last = busy;
@@ -105,6 +105,9 @@ enum { Edge = 1, Due, Timeout, ToastEnd, Cleanup, CloudWake, TitleClick };
 void loadOptions();
 void settings();
 bool verifySettings();
+void previewDialogs();
+void snapshotDialog(HWND w, const wchar_t *name);
+void checkSliderRepaints(HWND dialog);
 bool verifyTargets(HWND view, PositionEditor &editor);
 void edit(Id task = 0, Id step = 0, bool add = false);
 void detail(const Task &t, Id step = 0);
@@ -129,12 +132,16 @@ void openPanel(bool fromCard = false);
 void closePanel();
 void hideCard();
 void feedback();
+int reminderHeight();
 void cleanImages();
 bool removeFile(const Source &src);
 void paint(HWND w);
+void updateHover(HWND w, POINT client);
 void render(HWND w, HDC dc, RECT r, UINT dpi);
 int benchmark();
 void click(HWND w, UINT message, POINT p, WPARAM keys = 0);
+Text panelTipAt(POINT p, RECT *bounds = nullptr);
+void hidePanelTip();
 void cancelDrag();
 void dragTick();
 void titleClick();

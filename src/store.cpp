@@ -45,6 +45,14 @@ struct Query {
 template <class... A> void run(sqlite3 *db, const char *sql, const A &...args) {
     Query(db, sql, args...).row();
 }
+// Reading, dragging and moving by one row must agree on sibling order. Larger
+// completion positions come first only in the top-level archive. Older databases
+// have no completion positions, so use their completion timestamps to break ties.
+std::string inDisplayOrder(const char *select) {
+    return std::string(select) + R"( ORDER BY t.done<>0,
+ CASE WHEN t.parent=0 THEN -t.donePos ELSE t.donePos END,
+ CASE WHEN t.parent=0 THEN t.done END DESC,coalesce(t.pos,t.id),t.id)";
+}
 } // namespace
 Store::Store(const Text &path) {
     try {
@@ -174,12 +182,12 @@ Text Task::next() const {
 }
 std::vector<Task> Store::list(Id) {
     std::vector<Task> out;
-    Query q(db,
-            R"(SELECT t.id,t.created,t.done,t.due,t.seen,t.later,j.after>=0,j.after<0,t.unclear,t.title,
+    auto sql = inDisplayOrder(
+        R"(SELECT t.id,t.created,t.done,t.due,t.seen,t.later,j.after>=0,j.after<0,t.unclear,t.title,
  (SELECT CASE WHEN file='' AND note<>'' THEN '速记' ELSE app END FROM source s JOIN link l ON s.id=l.source WHERE l.task=t.id LIMIT 1),
  EXISTS(SELECT 1 FROM source s JOIN link l ON s.id=l.source WHERE l.task=t.id AND file<>'')
- FROM task t LEFT JOIN job j ON t.id=j.task WHERE t.parent=0
- ORDER BY t.done<>0,t.donePos,coalesce(t.pos,t.id),t.id)");
+ FROM task t LEFT JOIN job j ON t.id=j.task WHERE t.parent=0)");
+    Query q(db, sql.c_str());
     while (q.row()) {
         out.push_back({q.n(0),
                        q.n(1),
@@ -398,9 +406,7 @@ bool Store::moveMany(const Ids &ordered, Id target, Drop where) {
             reorderDone |= done;
         }
         Ids siblings;
-        Query order(db, "SELECT id FROM task WHERE parent=? "
-                        "ORDER BY done<>0,donePos,coalesce(pos,id),id",
-                    parent);
+        Query order(db, inDisplayOrder("SELECT t.id FROM task t WHERE t.parent=?").c_str(), parent);
         while (order.row())
             if (!carried.count(order.n(0)))
                 siblings.push_back(order.n(0));
@@ -417,8 +423,10 @@ bool Store::moveMany(const Ids &ordered, Id target, Drop where) {
         for (size_t i = 0; i < siblings.size(); ++i) {
             if (reorderOpen)
                 run(db, "UPDATE task SET pos=? WHERE id=? AND done=0", i + 1, siblings[i]);
-            if (reorderDone)
-                run(db, "UPDATE task SET donePos=? WHERE id=? AND done<>0", i + 1, siblings[i]);
+            if (reorderDone) {
+                auto rank = parent ? i + 1 : siblings.size() - i;
+                run(db, "UPDATE task SET donePos=? WHERE id=? AND done<>0", rank, siblings[i]);
+            }
         }
         for (Id old : oldParents)
             syncBranch(old);
@@ -431,9 +439,10 @@ bool Store::moveMany(const Ids &ordered, Id target, Drop where) {
 void Store::moveStep(Id task, Id step, int delta) {
     Id id = step ? step : task;
     Ids ids;
-    Query q(db, "SELECT id FROM task WHERE parent=(SELECT parent FROM task WHERE id=?) "
-                "AND (done<>0)=(SELECT done<>0 FROM task WHERE id=?) "
-                "ORDER BY donePos,coalesce(pos,id),id", id, id);
+    auto sql =
+        inDisplayOrder("SELECT t.id FROM task t WHERE t.parent=(SELECT parent FROM task WHERE id=?) "
+                       "AND (t.done<>0)=(SELECT done<>0 FROM task WHERE id=?)");
+    Query q(db, sql.c_str(), id, id);
     while (q.row())
         ids.push_back(q.n(0));
     auto i = std::find(ids.begin(), ids.end(), id) - ids.begin();

@@ -15,13 +15,29 @@ bool measuring = false;
 bool openedByEdge = false, waitForLeave = false, timerTest = false;
 constexpr auto startup = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr auto className = L"DoSoon.Native.1";
+constexpr auto toastClass = L"DoSoon.Toast.1";
+
+// Explorer can keep showing the old icon when a build replaces the same EXE.
+// Notify just this file and its image-list entry, without clearing other icons.
+void refreshFileIcon() {
+    wchar_t path[MAX_PATH]{};
+    auto n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return;
+    // Our EXE's only icon group is at index zero. SHGFI_ICONLOCATION can
+    // return an empty filename even when the system image index is valid.
+    SHFILEINFOW image{};
+    if (SHGetFileInfoW(path, 0, &image, sizeof(image), SHGFI_SYSICONINDEX) && image.iIcon > 0)
+        SHUpdateImageW(path, 0, 0, image.iIcon);
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path, nullptr);
+}
 
 void updateTray(DWORD mode) {
     int n = 0;
     for (auto &t : tasks)
         if (!t.done)
             n++;
-    auto tip = L"待会儿 · " + num(n) + L" 件未完成" + (paused ? L" · 已暂停" : L"");
+    auto tip = L"DoSoon · " + num(n) + L" 件未完成" + (paused ? L" · 已暂停" : L"");
     wcscpy_s(icon.szTip, tip.c_str());
     Shell_NotifyIconW(mode, &icon);
 }
@@ -90,13 +106,11 @@ void due() {
     Id next = opt.repeat ? at + 300 : 0;
     db->shown(batch.ids, next);
     showing = batch.ids;
-    int h = 116;
     for (auto id : showing)
         if (auto t = findTask(id)) {
             t->due = next;
             t->seen = at;
             t->later = false;
-            h += 40 + (!opt.privateCard && !t->next().empty() ? 25 : 0);
         }
     remaining = 10000;
     lastTick = GetTickCount64();
@@ -105,7 +119,7 @@ void due() {
         return;
     }
     ShowWindow(toast, SW_HIDE);
-    position(card, 360, h);
+    position(card, 360, reminderHeight());
     if (opt.sound && !playReminder(opt.tone) && opt.tone)
         playReminder(nullptr);
     SetTimer(host, Timeout, 100, nullptr);
@@ -323,6 +337,8 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return TRUE;
         case WM_PAINT:
             paint(w);
             return 0;
@@ -332,27 +348,48 @@ LRESULT dispatch(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             else if (w == card)
                 hideCard();
             return 0;
-        case WM_MOUSEMOVE:
-            if (w == panel && GetCapture() == panel)
-                click(w, msg, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        case WM_MOUSEMOVE: {
+            POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (w != toast) {
                 TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, w, 0};
                 TrackMouseEvent(&t);
-                if (w == panel)
+                if (w == panel) {
                     entered = true;
-                redraw(w);
+                    click(w, msg, point, wp);
+                }
+                updateHover(w, point);
             }
             return 0;
+        }
         case WM_CAPTURECHANGED:
         case WM_CANCELMODE:
             if (w == panel)
                 cancelDrag();
             return 0;
         case WM_MOUSELEAVE:
-            redraw(w);
+            if (w == panel)
+                hidePanelTip();
+            if (w != toast)
+                updateHover(w, {-1, -1});
             return 0;
+        case WM_MOVE:
+        case WM_SHOWWINDOW:
+            if (w != toast) {
+                POINT p{-1, -1};
+                if (visible(w) && GetCursorPos(&p))
+                    ScreenToClient(w, &p);
+                updateHover(w, p);
+            }
+            if (w == panel)
+                hidePanelTip();
+            break;
+        case WM_RBUTTONDOWN:
+            if (w == panel)
+                hidePanelTip();
+            break;
         case WM_MOUSEWHEEL:
             if (w == panel) {
+                hidePanelTip();
                 scroll = std::max(0, scroll - GET_WHEEL_DELTA_WPARAM(wp) * 72 / WHEEL_DELTA);
                 redraw(w);
             }
@@ -377,8 +414,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 }
-HWND window(DWORD extra) {
-    auto w = CreateWindowExW(WS_EX_TOOLWINDOW | extra, className, L"待会儿 · DoSoon", WS_POPUP, 0, 0, 0,
+HWND window(DWORD extra, const wchar_t *type = className) {
+    auto w = CreateWindowExW(WS_EX_TOOLWINDOW | extra, type, L"DoSoon", WS_POPUP, 0, 0, 0,
                              0, nullptr, nullptr, instance, nullptr);
     if (!w)
         throw std::runtime_error("window");
@@ -533,6 +570,7 @@ void startCloud() {
     cloudBusy = true;
 }
 void refresh() {
+    hidePanelTip();
     db->syncReminders(opt.repeat, now());
     tasks = db->list(now());
     // Manual choices apply only while the node stays in the same completion state.
@@ -591,7 +629,7 @@ void command(int id) {
             return;
         }
         if (settingsWindow && MessageBoxW(settingsWindow, L"退出会放弃尚未保存的设置。确定退出？",
-                                          L"待会儿", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+                                          L"DoSoon", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
             return;
         ++generation;
         PostQuitMessage(0);
@@ -633,6 +671,11 @@ void trayMenu() {
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
     instance = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (wcscmp(args, L"--refresh-icon") == 0) {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        refreshFileIcon();
+        return 0;
+    }
     bool bench = wcscmp(args, L"--benchmark") == 0 || wcscmp(args, L"--preview") == 0;
     timerTest = wcscmp(args, L"--reminder-test") == 0;
     bool smoke = timerTest || bench || wcscmp(args, L"--smoke-test") == 0;
@@ -678,11 +721,14 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
         wc.style = CS_DBLCLKS | CS_DROPSHADOW;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
+        wc.style = 0;
+        wc.lpszClassName = toastClass;
+        RegisterClassW(&wc);
         host = window(0);
         SetWindowTextW(host, smoke ? L"DoSoon.Test" : L"DoSoon.Host");
         panel = window(WS_EX_NOACTIVATE);
         card = window(WS_EX_NOACTIVATE);
-        toast = window(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+        toast = window(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, toastClass);
         overlay = window(0);
         SetWindowLongPtr(overlay, GWL_STYLE, GetWindowLongPtr(overlay, GWL_STYLE) | WS_CLIPCHILDREN);
         if (timerTest) {
@@ -806,10 +852,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR args, int) {
         }
         for (auto w : {overlay, panel, card, toast, host})
             DestroyWindow(w);
+        UnregisterClassW(toastClass, h);
         UnregisterClassW(className, h);
     } catch (...) {
         if (!smoke)
-            error(L"待会儿启动失败。请检查本地数据目录、数据库权限和可用空间。");
+            error(L"DoSoon 启动失败。请检查本地数据目录、数据库权限和可用空间。");
         result = 1;
     }
     if (smallIcon)

@@ -1,5 +1,6 @@
 #include <winrt/base.h>
 #include "app.h"
+#include "dialog_theme.h"
 #include <imm.h>
 #include <future>
 #include <map>
@@ -8,6 +9,7 @@ namespace {
 void setDialogIcons(HWND w) {
     SendMessage(w, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon));
     SendMessage(w, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+    dialogTheme::apply(w);
 }
 Text value(HWND w, int id) {
     Text s(GetWindowTextLengthW(GetDlgItem(w, id)) + 1, 0);
@@ -39,7 +41,7 @@ int option(const wchar_t *key, int fallback) {
 void status(HWND w) {
     for (int i = 0; i < 2; ++i) {
         SendDlgItemMessage(w, 11 + i, HKM_SETHOTKEY, opt.hot[i], 0);
-        set(w, 13 + i, opt.registered[i] ? L"已注册" : L"不可用，请重设");
+        set(w, 13 + i, folder.empty() ? L"仅预览" : opt.registered[i] ? L"已注册" : L"不可用，请重设");
     }
 }
 Text modelKey(const Provider &p) {
@@ -161,7 +163,10 @@ INT_PTR CALLBACK promptDialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         auto &p = *reinterpret_cast<Provider *>(lp);
         set(w, IDC_PROMPT_MODEL, p.name + L"  ·  " + p.model);
         set(w, IDC_PROMPT_TEXT, p.prompt.empty() ? defaultPrompt() : p.prompt);
-        return TRUE;
+        // Avoid the dialog manager selecting all text on first focus.
+        SetFocus(GetDlgItem(w, IDC_PROMPT_TEXT));
+        SendDlgItemMessageW(w, IDC_PROMPT_TEXT, EM_SETSEL, 0, 0);
+        return FALSE;
     }
     if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL)) {
         EndDialog(w, IDCANCEL);
@@ -519,6 +524,7 @@ struct Input {
     Id task, step;
     bool add;
     Text text, app;
+    bool previewOnly = false;
 };
 bool composing = false;
 LRESULT CALLBACK ime(HWND w, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -543,12 +549,16 @@ INT_PTR CALLBACK input(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtr(w, DWLP_USER, lp);
         auto &p = *reinterpret_cast<Input *>(lp);
         if (p.task)
-            SetWindowTextW(w, p.add ? L"添加子任务" : L"编辑标题");
+            SetWindowTextW(w, p.add ? L"DoSoon · 添加子任务" : L"DoSoon · 编辑标题");
         set(w, 10, p.text);
         composing = false;
         HWND field = GetDlgItem(w, 10);
         SetWindowSubclass(field, ime, 1, 0);
         SendMessage(field, EM_SETLIMITTEXT, 4096, 0);
+        auto hint = !p.task ? L"记下稍后要做的事…" : p.add ? L"输入子任务…" : L"输入任务标题…";
+        SendMessageW(field, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(hint));
+        if (p.previewOnly)
+            return FALSE;
         SetFocus(field);
         SendMessage(field, EM_SETSEL, 0, -1);
         SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -600,6 +610,8 @@ struct Preview {
         for (int control : {35, 36})
             ShowWindow(GetDlgItem(w, control), valid ? SW_SHOW : SW_HIDE);
         EnableWindow(GetDlgItem(w, 34), !s.file.empty());
+        // The source switch can replace one note field with an image and caption.
+        InvalidateRect(w, nullptr, TRUE);
         redraw(GetDlgItem(w, 33));
     }
 };
@@ -619,7 +631,9 @@ INT_PTR CALLBACK preview(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             SendDlgItemMessage(w, 31, CB_SETCURSEL, 0, 0);
             p.load(w);
-            return TRUE;
+            SetFocus(GetDlgItem(w, 30));
+            SendDlgItemMessageW(w, 30, EM_SETSEL, 0, 0);
+            return FALSE;
         }
         auto ptr = reinterpret_cast<Preview *>(GetWindowLongPtr(w, DWLP_USER));
         if (!ptr)
@@ -629,7 +643,7 @@ INT_PTR CALLBACK preview(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             auto item = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
             auto r = item->rcItem;
             Gdiplus::Graphics g(item->hDC);
-            g.Clear(Gdiplus::Color(242, 245, 244));
+            g.Clear(Gdiplus::Color(246, 246, 246));
             auto x = p.image->GetWidth(), y = p.image->GetHeight();
             if (x && y) {
                 double k = std::min(double(r.right) / x, double(r.bottom) / y);
@@ -771,6 +785,38 @@ bool verifySoundSettings() {
     return !settingsWindow && !opt.tone && opt.sound && !db->loadTone() && db->get(L"provider").empty();
 }
 } // namespace
+void previewDialogs() {
+    // Hidden windows use the same controls and initializers as the real dialogs.
+    auto show = [](int resource, DLGPROC proc, void *data, const wchar_t *name) {
+        auto w = CreateDialogParamW(instance, MAKEINTRESOURCEW(resource), nullptr, proc, LPARAM(data));
+        if (!w || IsWindowVisible(w))
+            throw std::runtime_error("hidden dialog");
+        try {
+            snapshotDialog(w, name);
+            if (resource == 102) {
+                SendDlgItemMessageW(w, 61, BM_CLICK, 0, 0);
+                snapshotDialog(w, L"settings-position.png");
+                SendDlgItemMessageW(w, 62, BM_CLICK, 0, 0);
+                SetDlgItemInt(w, 75, 203, FALSE);
+                SetDlgItemInt(w, 76, 158, FALSE);
+                snapshotDialog(w, L"settings-sidebar.png");
+                checkSliderRepaints(w);
+            }
+        } catch (...) {
+            DestroyWindow(w);
+            throw;
+        }
+        DestroyWindow(w);
+    };
+    Input note{0, 0, false, L"整理会议纪要，发给设计组", L"速记", true};
+    show(101, input, &note, L"text-entry.png");
+    SettingsState state;
+    show(102, config, &state, L"settings.png");
+    auto p = opt.provider;
+    show(IDD_PROMPT, promptDialog, &p, L"settings-prompt.png");
+    Preview record{L"整理会议纪要", {{1, now(), L"速记", note.text, L""}}};
+    show(103, preview, &record, L"detail.png");
+}
 DeletePlan planDeletion(const std::set<Id> &ids) {
     DeletePlan plan;
     size_t explicitCount = 0;

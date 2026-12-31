@@ -203,9 +203,72 @@ void checkCompletionOrder() {
     assert(order() == Ids({phase, x, y, z, sibling}));
     db.complete(b, true);
     db.complete(a, true);
-    assert(db.list(now()).back().id == a);
+    assert(db.list(now()).front().id == a);
     db.complete(a, false);
     assert(db.list(now()).front().id == a && order() == Ids({phase, x, y, z, sibling}));
+}
+void checkArchiveOrder(const std::filesystem::path &path) {
+    auto roots = [](Store &db) {
+        Ids ids;
+        for (const auto &t : db.list(now()))
+            ids.push_back(t.id);
+        return ids;
+    };
+    Id a, b, c, d, e, last;
+    {
+        Store db(path.wstring());
+        auto add = [&](Text title) { return db.save({0, 10, L"速记", title, L""}, false); };
+        a = add(L"A");
+        b = add(L"B");
+        c = add(L"C");
+        d = add(L"D");
+        e = add(L"E");
+        assert(db.move(d, a, Drop::Before));
+        last = db.addStep(a, L"最后一步");
+        db.complete(b, true);
+        db.complete(c, true);
+        db.check(a, last, true);
+        assert(roots(db) == Ids({d, e, a, c, b}));
+    }
+    auto setHistory = [&](const char *sql) {
+        sqlite3 *raw = nullptr;
+        assert(sqlite3_open16(path.c_str(), &raw) == SQLITE_OK);
+        assert(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    };
+    // Force a timestamp tie even if the test crossed a second boundary.
+    setHistory("UPDATE task SET done=100 WHERE done<>0");
+    {
+        Store db(path.wstring());
+        assert(roots(db) == Ids({d, e, a, c, b}));
+        db.complete(a, false);
+        assert(roots(db) == Ids({d, a, e, c, b}) && !task(db, a).steps.front().done);
+        db.check(a, last, true);
+        db.moveStep(c, 0, -1);
+        assert(roots(db) == Ids({d, e, c, a, b}));
+        db.moveStep(c, 0, 1);
+        assert(roots(db) == Ids({d, e, a, c, b}));
+        assert(db.moveMany({a, c}, b, Drop::After));
+        assert(roots(db) == Ids({d, e, b, a, c}));
+        db.complete(d, true);
+        assert(roots(db) == Ids({e, d, b, a, c}));
+    }
+    {
+        Store db(path.wstring());
+        assert(roots(db) == Ids({e, d, b, a, c}));
+        db.complete(d, false);
+        assert(roots(db) == Ids({d, e, b, a, c}));
+    }
+    // Legacy rows have only a completion timestamp, independent of creation order.
+    setHistory("UPDATE task SET donePos=0,done=CASE title WHEN 'B' THEN 25 WHEN 'C' THEN 15 "
+               "ELSE 20 END WHERE done<>0");
+    {
+        Store db(path.wstring());
+        assert(roots(db) == Ids({d, e, b, a, c}));
+        db.complete(e, true);
+        assert(roots(db) == Ids({d, e, b, a, c}) && task(db, e).done);
+    }
+    std::filesystem::remove(path);
 }
 void checkRelated() {
     Store db(L":memory:");
@@ -329,6 +392,7 @@ int main(int argc, char **argv) {
     assert(!std::filesystem::exists(path));
     checkTree(path);
     checkCompletionOrder();
+    checkArchiveOrder(path);
     checkGroupMove();
     checkGroupDeletion();
     checkRelated();
@@ -497,5 +561,6 @@ int main(int argc, char **argv) {
         p.url = L"https://user@example.org/v1/chat/completions";
         assert(!validate(p).empty());
     }
-    std::cout << "PASS: migration, nested moves, screenshot grouping, undo, restart, reminders, audio and cloud\n";
+    std::cout << "PASS: migration, archive order, nested moves, screenshot grouping, undo, restart, "
+                 "reminders, audio and cloud\n";
 }

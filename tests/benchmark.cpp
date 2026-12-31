@@ -4,6 +4,7 @@
 #include <psapi.h>
 #include <iomanip>
 bool testCrop(HDC frame, const Text &path, int width, int height);
+RECT panelRowBounds(Id id);
 namespace {
 using Clock = std::chrono::steady_clock;
 double elapsed(Clock::time_point t) {
@@ -34,33 +35,110 @@ void pump(int seconds) {
         }
     }
 }
-void snapshot(HWND w, int width, int height, const Text &name, std::ofstream &report) {
-    UINT dpi = 144;
+bool checkPanelTips(UINT dpi) {
+    auto hover = [&](int x) {
+        SendMessageW(panel, WM_MOUSEMOVE, 0, MAKELPARAM(scale(x, dpi), scale(36, dpi)));
+    };
+    hover(140);
+    HWND tip = nullptr;
+    EnumThreadWindows(
+        GetCurrentThreadId(),
+        [](HWND w, LPARAM out) -> BOOL {
+            wchar_t name[64]{};
+            GetClassNameW(w, name, 64);
+            if (GetWindow(w, GW_OWNER) != panel || wcscmp(name, TOOLTIPS_CLASSW))
+                return TRUE;
+            *reinterpret_cast<HWND *>(out) = w;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&tip));
+    if (!tip)
+        return false;
+    auto caption = [&] {
+        wchar_t buffer[256]{};
+        TOOLINFOW info{};
+        info.cbSize = sizeof(info);
+        info.lpszText = buffer;
+        SendMessageW(tip, TTM_ENUMTOOLSW, 0, reinterpret_cast<LPARAM>(&info));
+        return Text(buffer);
+    };
+    bool ok = caption() == L"100 项待处理";
+    hover(285);
+    ok = ok && caption() == L"截图";
+    SendMessageW(panel, WM_MOUSELEAVE, 0, 0);
+    return ok && SendMessageW(tip, TTM_GETTOOLCOUNT, 0, 0) == 0;
+}
+bool saveFrame(HBITMAP frame, const wchar_t *name) {
+    const CLSID png = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+    Gdiplus::Bitmap image(frame, nullptr);
+    return image.Save(name, &png, nullptr) == Gdiplus::Ok;
+}
+void snapshot(HWND w, int width, int height, const Text &name, std::ofstream &report, UINT dpi = 144,
+              bool measure = true) {
     RECT r{0, 0, scale(width, dpi), scale(height, dpi)};
     HDC dc = GetDC(nullptr), out = CreateCompatibleDC(dc);
     auto frame = CreateCompatibleBitmap(dc, r.right, r.bottom);
     auto old = SelectObject(out, frame);
     std::vector<double> times;
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < (measure ? 100 : 1); ++i) {
         auto t = Clock::now();
-        if (w == panel)
+        if (measure && w == panel)
             tasks = db->list(now());
         render(w, out, r, dpi);
         GdiFlush();
         times.push_back(elapsed(t) * 1000);
     }
-    std::sort(times.begin(), times.end());
-    report << "render p95 ms " << times[94] << " private MiB " << memory() << std::endl;
-    SelectObject(out, old);
-    {
-        const CLSID png = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
-        Gdiplus::Bitmap b(frame, nullptr);
-        if (b.Save(name.c_str(), &png, nullptr) != Gdiplus::Ok)
-            throw std::runtime_error("render");
+    if (measure) {
+        std::sort(times.begin(), times.end());
+        report << "render p95 ms " << times[94] << " private MiB " << memory() << std::endl;
+    } else if (w == panel) {
+        // Check the physical bitmap as well as logical hit targets at each scale.
+        auto grayAt = [&](int x, int y) {
+            return GetRValue(GetPixel(out, scale(x, dpi), scale(y, dpi)));
+        };
+        if (grayAt(273, 26) > 40 || grayAt(315, 26) >= 254 || grayAt(359, 713) >= 254 ||
+            grayAt(25, 725) != 255)
+            throw std::runtime_error("sidebar button alignment");
+    } else if (w == toast) {
+        bool white = false;
+        for (int y = 0; y < r.bottom; ++y)
+            for (int x = 0; x < r.right; ++x) {
+                auto pixel = GetPixel(out, x, y);
+                if (pixel == RGB(255, 255, 255))
+                    white = true;
+                if (pixel &&
+                    (abs(2 * x - r.right) > scale(54, dpi) || abs(2 * y - r.bottom) > scale(24, dpi)))
+                    throw std::runtime_error("decoration outside toast caption");
+            }
+        if (!white || (GetClassLongPtrW(w, GCL_STYLE) & CS_DROPSHADOW))
+            throw std::runtime_error("plain white toast text");
+        report << "plain black toast OK" << std::endl;
     }
+    if (w == card) {
+        // Both ends of each button share the same fill and hover target.
+        auto sample = [&](int x) { return GetPixel(out, scale(x, dpi), scale(height - 34, dpi)); };
+        auto left = sample(26), right = sample(334);
+        if (left != sample(166) || right != sample(194) || GetRValue(left) > 40 ||
+            GetRValue(right) >= 255 || sample(180) != RGB(255, 255, 255))
+            throw std::runtime_error("reminder button backgrounds");
+        for (int x : {26, 166, 194, 334}) {
+            auto d = GetDpiForWindow(w);
+            SendMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(scale(x, d), scale(height - 34, d)));
+            render(w, out, r, dpi);
+            if ((sample(26) != left) != (x < 180) || (sample(334) != right) != (x > 180))
+                throw std::runtime_error("reminder hover bounds");
+        }
+        SendMessageW(w, WM_MOUSELEAVE, 0, 0);
+        render(w, out, r, dpi);
+        report << "reminder button bounds at " << dpi << " dpi OK" << std::endl;
+    }
+    SelectObject(out, old);
+    bool ok = saveFrame(frame, name.c_str());
     DeleteObject(frame);
     DeleteDC(out);
     ReleaseDC(nullptr, dc);
+    if (!ok)
+        throw std::runtime_error("render");
 }
 void crops(std::ofstream &report) {
     // No desktop pixels are read. The source is a synthetic 4K frame.
@@ -118,6 +196,117 @@ void crops(std::ofstream &report) {
            << memory() << std::endl;
 }
 } // namespace
+// Dispatch real hover messages without moving the user's cursor. Repeated moves
+// within the same control should not enqueue more paints.
+static bool stableHover(HWND w, int x, int y) {
+    SendMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+    ValidateRect(w, nullptr);
+    for (int i = 0; i < 32; ++i)
+        SendMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(x + i % 3, y + i % 2));
+    return !GetUpdateRect(w, nullptr, FALSE);
+}
+// Print the actual client and controls without showing dialogs or capturing desktop pixels.
+void snapshotDialog(HWND w, const wchar_t *name) {
+    RECT area{};
+    if (!GetClientRect(w, &area) || IsRectEmpty(&area))
+        throw std::runtime_error("dialog size");
+    HDC screenDC = GetDC(nullptr), out = CreateCompatibleDC(screenDC);
+    auto frame = CreateCompatibleBitmap(screenDC, area.right, area.bottom);
+    auto old = SelectObject(out, frame);
+    auto button = GetDlgItem(w, IDOK);
+    auto sample = [&] {
+        SendMessageW(button, WM_PRINTCLIENT, WPARAM(out), PRF_CLIENT);
+        int pad = scale(10, GetDpiForWindow(button));
+        return GetPixel(out, pad, pad);
+    };
+    if (button && (GetWindowLongPtrW(w, GWL_STYLE) & WS_CLIPCHILDREN)) {
+        auto idle = sample();
+        bool steady = stableHover(button, 12, 12);
+        auto hot = sample();
+        SendMessageW(button, WM_MOUSELEAVE, 0, 0);
+        if (!steady || idle == hot || sample() != idle)
+            throw std::runtime_error("dialog hover transition");
+    }
+    FillRect(out, &area, GetSysColorBrush(COLOR_WINDOW));
+    constexpr LPARAM body = PRF_CLIENT | PRF_ERASEBKGND;
+    SendMessageW(w, WM_PRINT, WPARAM(out), body);
+    // IsWindowVisible would also test the hidden parent. Only print the selected settings page.
+    auto first = GetWindow(w, GW_CHILD);
+    for (HWND c = GetWindow(first, GW_HWNDLAST); c; c = GetWindow(c, GW_HWNDPREV)) {
+        if (!(GetWindowLongPtr(c, GWL_STYLE) & WS_VISIBLE))
+            continue;
+        wchar_t type[48]{};
+        GetClassNameW(c, type, int(std::size(type)));
+        if ((GetWindowLongPtrW(w, GWL_STYLE) & WS_CLIPCHILDREN) && IsWindowEnabled(c) &&
+            (!_wcsicmp(type, L"Button") || !_wcsicmp(type, L"ComboBox") || !_wcsicmp(type, L"Static") ||
+             !_wcsicmp(type, TRACKBAR_CLASSW))) {
+            if (!stableHover(c, 8, 8))
+                throw std::runtime_error("repeated control hover repaint");
+            SendMessageW(c, WM_MOUSELEAVE, 0, 0);
+        }
+        RECT bounds{};
+        GetWindowRect(c, &bounds);
+        MapWindowPoints(nullptr, w, reinterpret_cast<POINT *>(&bounds), 2);
+        int state = SaveDC(out);
+        IntersectClipRect(out, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        SetViewportOrgEx(out, bounds.left, bounds.top, nullptr);
+        SendMessageW(c, WM_PRINT, WPARAM(out), body | PRF_NONCLIENT | PRF_CHILDREN);
+        RestoreDC(out, state);
+    }
+    SelectObject(out, old);
+    bool ok = saveFrame(frame, name);
+    DeleteObject(frame);
+    DeleteDC(out);
+    ReleaseDC(nullptr, screenDC);
+    if (!ok)
+        throw std::runtime_error("dialog preview");
+}
+// A WM_PRINT snapshot alone cannot detect stale pixels from a clipped WM_PAINT.
+// Give the test dialog its own transparent, non-interactive surface. Compare
+// the slider's actual client pixels to a full paint after each value change.
+void checkSliderRepaints(HWND dialog) {
+    auto style = GetWindowLongPtrW(dialog, GWL_EXSTYLE) & ~WS_EX_APPWINDOW;
+    SetWindowLongPtrW(dialog, GWL_EXSTYLE,
+                      style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED);
+    if (!SetLayeredWindowAttributes(dialog, 0, 0, LWA_ALPHA))
+        throw std::runtime_error("slider test surface");
+    ShowWindow(dialog, SW_SHOWNOACTIVATE);
+    RedrawWindow(dialog, nullptr, nullptr, RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_UPDATENOW);
+    auto slider = GetDlgItem(dialog, 71);
+    RECT r{};
+    GetClientRect(slider, &r);
+    auto dc = GetDC(slider);
+    auto copy = CreateCompatibleDC(dc);
+    auto bitmap = CreateCompatibleBitmap(dc, 2 * r.right, r.bottom);
+    auto old = SelectObject(copy, bitmap);
+    auto matches = [&] {
+        UpdateWindow(slider);
+        if (!BitBlt(copy, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY))
+            return false;
+        SetViewportOrgEx(copy, r.right, 0, nullptr);
+        SendMessageW(slider, WM_PRINTCLIENT, WPARAM(copy), PRF_CLIENT);
+        SetViewportOrgEx(copy, 0, 0, nullptr);
+        for (int y = 0; y < r.bottom; ++y)
+            for (int x = 0; x < r.right; ++x)
+                if (GetPixel(copy, x, y) != GetPixel(copy, x + r.right, y))
+                    return false;
+        return true;
+    };
+    bool ok = old && matches();
+    for (int v : {28, 203, 158, 0, 400}) {
+        SetDlgItemInt(dialog, 75, v, FALSE);
+        ok = ok && SendMessageW(slider, TBM_GETPOS, 0, 0) == v && matches();
+    }
+    SendDlgItemMessageW(dialog, 80, BM_CLICK, 0, 0);
+    ok = ok && SendMessageW(slider, TBM_GETPOS, 0, 0) == 28 && matches();
+    SelectObject(copy, old);
+    DeleteObject(bitmap);
+    DeleteDC(copy);
+    ReleaseDC(slider, dc);
+    ShowWindow(dialog, SW_HIDE);
+    if (!ok)
+        throw std::runtime_error("slider repaint mismatch");
+}
 int benchmark() {
     std::ofstream report("benchmark.txt");
     report << std::fixed << std::setprecision(4);
@@ -162,7 +351,17 @@ int benchmark() {
     SetWindowPos(panel, nullptr, 0, 0, scale(408, panelDpi), scale(760, panelDpi),
                  SWP_NOACTIVATE | SWP_NOZORDER);
     snapshot(panel, 408, 760, L"sidebar.png", report);
-    snapshot(card, 360, 261, L"reminder.png", report);
+    opt.privateCard = true;
+    int minutes = opt.minutes;
+    opt.minutes = 1440;
+    snapshot(card, 360, reminderHeight(), L"reminder-private.png", report, 120, false);
+    opt.privateCard = false;
+    opt.minutes = minutes;
+    showing.resize(1);
+    snapshot(card, 360, reminderHeight(), L"reminder-single.png", report, 120, false);
+    showing = {id, list[1].id, list[2].id};
+    snapshot(card, 360, reminderHeight(), L"reminder.png", report);
+    snapshot(toast, 140, 48, L"saved.png", report, 120, false);
     // Exercise the actual hit targets. The render above used 144 dpi, so pass physical points.
     auto tap = [](HWND w, int x, int y, WPARAM keys = 0) {
         auto dpi = GetDpiForWindow(w);
@@ -170,13 +369,43 @@ int benchmark() {
         click(w, WM_LBUTTONDOWN, p, keys);
         click(w, WM_LBUTTONUP, p, keys);
     };
-    tap(panel, 350, 94);
+    auto tip = [&](int x, int y) { return panelTipAt({scale(x, panelDpi), scale(y, panelDpi)}); };
+    auto repaint = [&] {
+        RECT bounds{};
+        GetClientRect(panel, &bounds);
+        auto dc = GetDC(panel);
+        render(panel, dc, bounds, panelDpi);
+        ReleaseDC(panel, dc);
+    };
+    if (tip(140, 36) != L"100 项待处理" || tip(285, 36) != L"截图" || tip(328, 36) != L"文本" ||
+        tip(371, 36) != L"关闭" || tip(371, 725) != L"设置" || tip(371, 97) != L"完成" ||
+        tip(330, 132) != L"查看原图" || tip(371, 132) != L"更多" || !tip(371, 700).empty())
+        return 42;
+    if (!checkPanelTips(panelDpi))
+        return 45;
+    report << "native sidebar tooltips OK" << std::endl;
+    if (!stableHover(panel, scale(285, panelDpi), scale(36, panelDpi)) ||
+        !stableHover(card, scale(34, GetDpiForWindow(card)),
+                     scale(reminderHeight() - 34, GetDpiForWindow(card))))
+        return 48;
+    for (auto w : {panel, card})
+        SendMessageW(w, WM_MOUSELEAVE, 0, 0);
+    report << "stable hover on sidebar and reminder OK" << std::endl;
+    tap(panel, 371, 97);
     if (confirm != 1 || findTask(1)->done)
         return 4;
+    repaint();
+    if (tip(330, 169) != L"确认全部完成" || tip(371, 169) != L"取消")
+        return 46;
+    tap(panel, 371, 169);
+    if (confirm || findTask(1)->done)
+        return 47;
+    repaint();
     tap(panel, 22, 94);
     if (!folded.count(1) || findTask(1)->done)
         return 5;
-    tap(card, 255, 223);
+    // An intervening save toast must not invalidate the reminder's hit targets.
+    tap(card, 255, reminderHeight() - 34);
     if (!findTask(id)->later || !findTask(list[1].id)->later || !findTask(list[2].id)->later ||
         findTask(list[8].id)->later)
         return 6;
@@ -188,12 +417,11 @@ int benchmark() {
     if (findTask(id)->steps.front().id != first)
         return 24;
     folded.clear();
-    auto drag = [&](int fromY, int toY, int toX = 115) {
-        RECT bounds{};
-        GetClientRect(panel, &bounds);
-        auto dc = GetDC(panel);
-        render(panel, dc, bounds, panelDpi);
-        ReleaseDC(panel, dc);
+    auto drag = [&](Id source, Id target, int toX = 115, int offset = 0) {
+        repaint();
+        int fromY = panelRowBounds(source).top + 20;
+        auto dest = panelRowBounds(target);
+        int toY = (dest.top + dest.bottom) / 2 + offset;
         POINT from{scale(115, panelDpi), scale(fromY, panelDpi)};
         POINT to{scale(toX, panelDpi), scale(toY, panelDpi)};
         click(panel, WM_LBUTTONDOWN, from);
@@ -201,23 +429,24 @@ int benchmark() {
         click(panel, WM_LBUTTONUP, to);
     };
     // A root over a third-level row can join the second level by moving left.
-    drag(333, 245, 57);
+    auto reportStep = findTask(id)->steps[2].id;
+    drag(list[1].id, reportStep, 60);
     if (findTask(list[1].id) || findTask(id)->steps.back().id != list[1].id ||
         findTask(id)->steps.back().depth != 1)
         return 20;
-    drag(333, 260, 76);
+    drag(list[1].id, reportStep, 78, 4);
     if (findTask(id)->steps[3].id != list[1].id || findTask(id)->steps[3].depth != 2)
         return 21;
-    drag(290, 245, 38);
+    drag(list[1].id, reportStep, 42);
     if (tasks[1].id != list[1].id || findTask(id)->steps.size() != 4)
         return 22;
-    drag(199, 350); // Move the entire phase into the next task.
+    drag(phase, list[1].id); // Move the entire phase into the next task.
     if (findTask(id)->steps.size() != 1 || findTask(list[1].id)->steps.size() != 3)
         return 17;
-    drag(275, 80); // Lift the phase above the original task.
+    drag(phase, id, 42, -9); // Lift the phase above the original task.
     if (tasks.front().id != phase || tasks.front().steps.size() != 2)
         return 18;
-    drag(90, 155); // Cannot drop a task inside itself.
+    drag(phase, reportStep); // Cannot drop a task inside itself.
     if (tasks.front().id != phase || tasks.front().steps.size() != 2)
         return 19;
     report << "drag tests OK" << std::endl;
@@ -236,15 +465,8 @@ int benchmark() {
     db->move(phase, id, Drop::Inside);
     db->check(id, phase, true);
     refresh();
-    auto repaint = [&] {
-        RECT bounds{};
-        GetClientRect(panel, &bounds);
-        auto dc = GetDC(panel);
-        render(panel, dc, bounds, panelDpi);
-        ReleaseDC(panel, dc);
-    };
     repaint();
-    tap(panel, 41, 199);
+    tap(panel, 42, panelRowBounds(phase).top + 20);
     if (!expandedDone.count(phase) || isFolded(phase, true))
         return 28;
     db->check(id, phase, false);
@@ -254,42 +476,43 @@ int benchmark() {
     report << "completion folding OK" << std::endl;
     folded.insert(id);
     repaint();
-    tap(panel, 115, 244, MK_CONTROL);
-    tap(panel, 115, 94, MK_SHIFT);
+    auto select = [&](Id row, WPARAM keys) { tap(panel, 115, panelRowBounds(row).top + 20, keys); };
+    select(list[2].id, MK_CONTROL);
+    select(id, MK_SHIFT);
     if (selected != std::set<Id>{id, list[1].id, list[2].id})
         return 30;
-    tap(panel, 115, 169, MK_SHIFT);
+    select(list[1].id, MK_SHIFT);
     if (selected != std::set<Id>{list[1].id, list[2].id})
         return 31;
-    tap(panel, 115, 394, MK_SHIFT | MK_CONTROL);
+    select(list[4].id, MK_SHIFT | MK_CONTROL);
     if (selected != std::set<Id>{list[1].id, list[2].id, list[3].id, list[4].id})
         return 32;
-    tap(panel, 115, 244, MK_CONTROL);
-    tap(panel, 115, 394, MK_CONTROL);
-    drag(319, 105); // Drag from the last selected row into the folded first task.
+    select(list[2].id, MK_CONTROL);
+    select(list[4].id, MK_CONTROL);
+    drag(list[3].id, id); // Drag from the last selected row into the folded first task.
     auto &steps = findTask(id)->steps;
     if (folded.count(id) || steps.size() != 6 || steps[4].id != list[1].id || steps[5].id != list[3].id)
         return 33;
     folded.insert(phase);
     repaint();
-    tap(panel, 115, 164, MK_CONTROL);
-    tap(panel, 115, 235, MK_SHIFT);
+    select(first, MK_CONTROL);
+    select(list[1].id, MK_SHIFT);
     if (selected != std::set<Id>{first, phase, list[1].id})
         return 34;
-    drag(164, 286, 57); // Align with the last sibling's title, skipping the hidden descendants.
+    drag(first, list[3].id, 60, 5); // Align with the last sibling's title, skipping hidden descendants.
     auto &after = findTask(id)->steps;
     if (after.size() != 6 || after[0].id != list[3].id || after[1].id != first ||
         after[2].id != phase || after[3].parent != phase || after[5].id != list[1].id ||
         after[1].parent != id || after[2].parent != id || after[5].parent != id)
         return 35;
     repaint();
-    tap(panel, 115, 94, MK_SHIFT);
+    select(id, MK_SHIFT);
     if (selected != std::set<Id>{id, list[3].id, first})
         return 36;
-    drag(199, 235); // No part of the selection may move into its own subtree.
+    drag(first, phase); // No part of the selection may move into its own subtree.
     if (!findTask(id) || findTask(id)->steps[1].parent != id || selected.size() != 3)
         return 37;
-    drag(199, 335); // Dragging a selected child carries its selected parent once.
+    drag(first, list[2].id); // Dragging a selected child carries its selected parent once.
     auto dest = findTask(list[2].id);
     if (findTask(id) || !dest || dest->steps.size() != 7 || dest->steps[0].id != id ||
         dest->steps[1].parent != id || dest->steps[2].parent != id)
@@ -311,9 +534,77 @@ int benchmark() {
     if (findTask(list[4].id) || findTask(list[2].id)->steps.size() != 4)
         return 41;
     report << "single and batch deletion dialogs OK" << std::endl;
+    selected.clear();
+    selectionAnchor = 0;
+    folded.clear();
+    // Open the archive and undo the most recently completed row through its icon.
+    Id older = list[5].id, latest = list[6].id;
+    db->complete(older, true);
+    db->complete(latest, true);
+    refresh();
+    scroll = 100000;
+    repaint();
+    tap(panel, 115, 668);
+    if (!showDone)
+        return 51;
+    scroll = 100000;
+    repaint();
+    auto newest = panelRowBounds(latest);
+    if (newest.bottom > panelRowBounds(older).top || tip(371, newest.top + 23) != L"撤销完成")
+        return 52;
+    tap(panel, 371, newest.top + 23);
+    if (findTask(latest)->done || !findTask(older)->done)
+        return 53;
+    showDone = false;
+    scroll = 0;
+    report << "newest completed row and undo OK" << std::endl;
+    tasks.clear();
+    repaint();
+    if (!tip(140, 36).empty() || tip(371, 725) != L"设置")
+        return 43;
+    Task sample{};
+    sample.id = 1;
+    sample.created = now() - 75;
+    sample.app = L"ChatGPT";
+    sample.title = L"修改 DoSoon 界面 UI 风格";
+    sample.image = true;
+    sample.steps.push_back({2, 0, L"配色", sample.id});
+    tasks.push_back(sample);
+    for (int i = 0; i < 11; ++i) {
+        Task done{};
+        done.id = 3 + i;
+        done.done = now();
+        done.title = L"已完成的任务";
+        tasks.push_back(done);
+    }
+    for (UINT sampleDpi : {96, 120, 144}) {
+        snapshot(panel, 408, 760, L"sidebar-" + num(sampleDpi) + L".png", report, sampleDpi, false);
+        if (tip(140, 36) != L"1 项待处理" || tip(371, 170) != L"完成" || tip(371, 725) != L"设置")
+            return 44;
+    }
+    report << "sidebar badge, icons and layout at 100/125/150% OK" << std::endl;
+    tasks.front().title = Text(240, L'W') + L".txt";
+    repaint();
+    if (panelRowBounds(1).bottom < 235)
+        return 48;
+    tasks.front().done = now();
+    showDone = true;
+    repaint();
+    if (!tip(140, 36).empty() || tip(371, panelRowBounds(1).top + 23) != L"撤销完成")
+        return 49;
+    scroll = 100000;
+    repaint();
+    if (panelRowBounds(tasks.back().id).bottom > 696 || !tip(371, 703).empty() ||
+        tip(371, 725) != L"设置" || tip(285, 36) != L"截图")
+        return 50;
+    showDone = false;
+    scroll = 0;
+    report << "long titles, completed rows and scroll boundaries OK" << std::endl;
     if (!verifyCapture(true))
         return 25;
     report << "capture editor OK" << std::endl;
+    previewDialogs();
+    report << "dialog previews, control hover and slider repaints OK" << std::endl;
     auto baseline = memory();
     crops(report);
     if (GetEnvironmentVariableW(L"DOSOON_COOLDOWN", nullptr, 0)) {
